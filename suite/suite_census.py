@@ -113,12 +113,12 @@ DRIVERLESS_TESTS = (
 # for each group on purpose (homelab#332, story 32). Upstream's database job does
 # not run these files, except test_graphiti_mock.py, where it skips the test on
 # FalkorDB. tests/test_group_graphs.py runs retrieve_episodes with the episodes
-# in the group's graph.
+# in the group's graph. Measured: with the fixture on the graph of group_id,
+# the 6 tests that do not save through a namespace pass.
 DESELECTED_ONE_GRAPH = (
     'tests/test_graphiti_mock.py::test_graphiti_retrieve_episodes',
     'tests/test_add_triplet.py::test_add_triplet_merges_attributes',
     'tests/test_add_triplet.py::test_add_triplet_updates_summary',
-    'tests/test_add_triplet.py::test_add_triplet_updates_labels',
     'tests/test_add_triplet.py::test_add_triplet_preserves_existing_attributes',
     'tests/test_add_triplet.py::test_add_triplet_edge_uuid_with_different_nodes_creates_new_edge',
     'tests/test_node_delete_int.py::test_remove_episode_deletes_exclusive_node',
@@ -131,9 +131,9 @@ DESELECTED_ONE_GRAPH = (
 # Tests that fail on every store in graphiti-core 1.0.0rc1, for a reason in the
 # test. Upstream's database job does not run them.
 DESELECTED_UPSTREAM_BROKEN = (
-    # Since graphiti #1964 add_triplet resolves a node with an unknown UUID and
-    # raises no ValueError. The path does not read the store; upstream marks the
-    # three xfail for Relate only.
+    # The three expect ValueError('Node with UUID ... not found'). No code of
+    # graphiti-core 1.0.0rc1 or of its MCP server raises that message: since
+    # graphiti #1964 add_triplet resolves a node with an unknown UUID.
     'tests/test_add_triplet.py::test_add_triplet_invalid_source_uuid',
     'tests/test_add_triplet.py::test_add_triplet_invalid_target_uuid',
     'tests/test_add_triplet.py::test_add_triplet_invalid_both_uuids',
@@ -152,11 +152,21 @@ DESELECTED_UPSTREAM_BROKEN = (
     'tests/test_identity_properties_int.py::test_resolve_nodes_matches_identity_property_without_llm',
 )
 
+# A test that expects get_by_uuid to give no Entity label. The driver gives
+# Entity and the extra labels, as labels(n) gives them on FalkorDB. Upstream
+# marks the test xfail on Relate for the same reason.
+DESELECTED_ENTITY_LABEL = ('tests/test_add_triplet.py::test_add_triplet_updates_labels',)
+
 # A test that needs a real LLM and embedder: Graphiti with its default OpenAI
 # clients. Upstream skips it on FalkorDB.
 DESELECTED_REAL_LLM = ('tests/test_graphiti_int.py::test_graphiti_init',)
 
-DESELECTED = DESELECTED_ONE_GRAPH + DESELECTED_UPSTREAM_BROKEN + DESELECTED_REAL_LLM
+DESELECTED = (
+    DESELECTED_ONE_GRAPH
+    + DESELECTED_UPSTREAM_BROKEN
+    + DESELECTED_ENTITY_LABEL
+    + DESELECTED_REAL_LLM
+)
 
 # The skips for the FalkorDB server that ci/lift-falkordb-skips.py lifts.
 LIFTED_SKIPS = 9
