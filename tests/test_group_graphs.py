@@ -8,32 +8,17 @@ it creates with its labels and indexes on first use, once.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
 
 import pytest
-from conftest import axis, connect, unique_name
-from graphiti_core.cross_encoder.client import CrossEncoderClient
-from graphiti_core.embedder.client import EmbedderClient
-from graphiti_core.graphiti import Graphiti
-from graphiti_core.llm_client import LLMClient
+from conftest import axis, connect, offline_graphiti, unique_name
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data
 
-from graphiti_age_driver import AGEDriver
 from graphiti_age_driver.schema import EDGE_LABELS, VERTEX_LABELS, index_names
 
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 11, 9, 2, 0, tzinfo=UTC)
-
-
-def _graphiti(driver: AGEDriver) -> Graphiti:
-    return Graphiti(
-        graph_driver=driver,
-        llm_client=Mock(spec=LLMClient),
-        embedder=Mock(spec=EmbedderClient),
-        cross_encoder=Mock(spec=CrossEncoderClient),
-    )
 
 
 def _episode(name: str, group: str, valid_at: datetime, content: str = 'c') -> EpisodicNode:
@@ -128,9 +113,10 @@ async def test_a_group_id_with_a_dash_gets_its_own_graph(driver):
     clone = driver.clone(group)
     node = EntityNode(name='Alice', group_id=group, labels=['Person'], created_at=NOW)
     node.name_embedding = axis(0)
-    await node.save(clone)
+    await clone.entity_node_ops.save(clone, node)
 
-    assert [n.uuid for n in await EntityNode.get_by_group_ids(clone, [group])] == [node.uuid]
+    found = await clone.entity_node_ops.get_by_group_ids(clone, [group])
+    assert [n.uuid for n in found] == [node.uuid]
     assert set(index_names()) <= _graph_indexes(group)
 
 
@@ -142,8 +128,8 @@ async def test_a_group_graph_gets_every_index_once_on_first_use(driver):
     )
 
     first, second = driver.clone(group), driver.clone(group)
-    await _episode('one', group, NOW).save(first)
-    await _episode('two', group, NOW).save(second)
+    await first.episode_node_ops.save(first, _episode('one', group, NOW))
+    await second.episode_node_ops.save(second, _episode('two', group, NOW))
 
     assert len(created) == 1
     assert set(index_names()) <= _graph_indexes(group)
@@ -156,7 +142,7 @@ async def test_a_failed_graph_creation_fails_the_call_and_is_tried_again(driver)
 
     for _ in range(2):
         with pytest.raises(Exception, match='public'):
-            await _episode('one', 'public', NOW).save(clone)
+            await clone.episode_node_ops.save(clone, _episode('one', 'public', NOW))
     assert 'public' not in driver._store.ready_graphs
 
 
@@ -165,10 +151,29 @@ async def test_a_group_clone_reads_and_writes_only_its_graph(driver):
     clone = driver.clone(group)
     node = EntityNode(name='Alice', group_id=group, labels=['Person'], created_at=NOW)
     node.name_embedding = axis(0)
-    await node.save(clone)
+    await clone.entity_node_ops.save(clone, node)
 
-    assert [n.uuid for n in await EntityNode.get_by_group_ids(clone, [group])] == [node.uuid]
-    assert await EntityNode.get_by_group_ids(driver, [group]) == []
+    assert [
+        n.uuid for n in await clone.entity_node_ops.get_by_uuids(clone, [node.uuid], group)
+    ] == [node.uuid]
+    assert await driver.entity_node_ops.get_by_uuids(driver, [node.uuid], group) == []
+
+
+async def test_get_by_group_ids_reads_each_group_in_its_own_graph(driver):
+    """As graphiti-core 1.0 does on FalkorDB: the base driver reads a group in
+    the group's graph, and more groups merge newest uuid first."""
+    first, second = unique_name('grp'), unique_name('grp')
+    nodes = []
+    for index, group in enumerate((first, second)):
+        node = EntityNode(name=f'n{index}', group_id=group, created_at=NOW)
+        node.name_embedding = axis(index)
+        await driver.clone(group).entity_node_ops.save(driver.clone(group), node)
+        nodes.append(node)
+
+    ops = driver.entity_node_ops
+    assert [n.uuid for n in await ops.get_by_group_ids(driver, [first])] == [nodes[0].uuid]
+    merged = await ops.get_by_group_ids(driver, [first, second], limit=1)
+    assert [n.uuid for n in merged] == [max(node.uuid for node in nodes)]
 
 
 async def test_retrieve_episodes_reads_the_group_graph(driver):
@@ -181,28 +186,44 @@ async def test_retrieve_episodes_reads_the_group_graph(driver):
         for n in (1, 2, 3)
     ]
     for episode in episodes:
-        await episode.save(clone)
+        await clone.episode_node_ops.save(clone, episode)
 
-    found = await _graphiti(driver).retrieve_episodes(
-        NOW - timedelta(days=3), last_n=5, group_ids=[group], source=EpisodeType.message
+    found = await offline_graphiti(driver).retrieve_episodes(
+        NOW - timedelta(days=3), last_n=5, source=EpisodeType.message, group_ids=[group]
     )
 
     assert [episode.name for episode in found] == ['test_episode_3', 'test_episode_2']
 
 
-async def test_clear_data_clears_only_the_drivers_graph(driver):
-    """As on FalkorDB: the MCP clear_graph tool passes the group's clone."""
-    group = unique_name('grp')
+async def test_clear_data_clears_the_groups_in_the_drivers_graph_and_their_own(driver):
+    """As on FalkorDB in graphiti-core 1.0: the groups' data goes from the
+    driver's graph and from each group's own graph. Other groups stay."""
+    group, kept = unique_name('grp'), unique_name('grp')
     clone = driver.clone(group)
-    await _episode('in group graph', group, NOW).save(clone)
-    await _episode('in default graph', group, NOW).save(driver)
+    in_group_graph = _episode('in group graph', group, NOW)
+    in_default_graph = _episode('in default graph', group, NOW)
+    other_group = _episode('other group', kept, NOW)
+    await clone.episode_node_ops.save(clone, in_group_graph)
+    await driver.episode_node_ops.save(driver, in_default_graph)
+    await driver.episode_node_ops.save(driver, other_group)
 
     await clear_data(driver, [group])
 
-    assert await EpisodicNode.get_by_group_ids(driver, [group]) == []
-    assert [e.name for e in await EpisodicNode.get_by_group_ids(clone, [group])] == [
-        'in group graph'
+    ops = driver.episode_node_ops
+    assert await ops.get_by_uuids(driver, [in_default_graph.uuid], group) == []
+    assert await ops.get_by_uuids(clone, [in_group_graph.uuid], group) == []
+    assert [e.uuid for e in await ops.get_by_uuids(driver, [other_group.uuid], kept)] == [
+        other_group.uuid
     ]
+
+
+async def test_clear_data_creates_no_graph_for_a_group(driver):
+    group = unique_name('grp')
+
+    await clear_data(driver, [group])
+
+    assert not await driver._graph_exists(group)
+    assert group not in driver._store.ready_graphs
 
 
 async def test_an_embedding_of_another_dimension_is_refused(driver):
@@ -212,4 +233,4 @@ async def test_an_embedding_of_another_dimension_is_refused(driver):
     node.name_embedding = [0.1] * 384
 
     with pytest.raises(ValueError, match='384 dimensions'):
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)

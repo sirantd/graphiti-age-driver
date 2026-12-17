@@ -2,10 +2,10 @@
 through an index.
 
 A test of "the index exists" is not enough, because the plan is what silently
-changes. So this file runs a workload that calls EVERY method of both
-interfaces on a seeded graph, records every statement at the one place the
-driver sends SQL (``_execute``), and asks PostgreSQL for the plan of exactly
-that statement with its real parameters.
+changes. So this file runs a workload that calls EVERY public method of the 11
+operation objects of graphiti-core 1.0 on a seeded graph, records every
+statement at the one place the driver sends SQL (``_execute``), and asks
+PostgreSQL for the plan of exactly that statement with its real parameters.
 
 The rules for a plan, as in sirantd/cognee-age-adapter:
 
@@ -23,9 +23,12 @@ The rules for a plan, as in sirantd/cognee-age-adapter:
   the labels. Without these two rules the test failed at random: an autovacuum
   changed the statistics, and the planner read a label through a whole index.
 
-``WHOLE_GRAPH`` is the closed list of calls whose job is to read or delete a
-whole label. They are in the workload, so the census sees them, but their
-plans are not checked.
+The workload runs on the clone of ``GROUP``: graphiti-core 1.0 reads a group in
+the graph of that group, so the seed and the reads must be in one graph.
+
+``UNPLANNED`` is the closed list of calls whose plans are not checked: the reads
+and deletes of a whole label, and the index DDL. They are in the workload, so
+the census sees them.
 
 graphiti's own Cypher on the generic path gets the same check: each text of
 ``driver.REVIEWED_QUERIES`` runs with the parameters that graphiti sends.
@@ -41,9 +44,8 @@ from typing import Any, LiteralString, cast
 from uuid import uuid4
 
 import pytest
-from conftest import EMBEDDING_DIM, axis, connect
-from graphiti_core.driver.graph_operations.graph_operations import GraphOperationsInterface
-from graphiti_core.driver.search_interface.search_interface import SearchInterface
+from conftest import EMBEDDING_DIM, axis, connect, unique_name
+from graphiti_core.driver.driver import GraphDriver
 from graphiti_core.edges import (
     CommunityEdge,
     EntityEdge,
@@ -53,6 +55,7 @@ from graphiti_core.edges import (
 )
 from graphiti_core.nodes import CommunityNode, EntityNode, EpisodeType, EpisodicNode, SagaNode
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
+from graphiti_core.utils.bulk_utils import _entity_edge_record, _entity_node_record
 from psycopg import sql
 
 from graphiti_age_driver import AGEDriver
@@ -68,22 +71,25 @@ LABEL_TABLES = (*VERTEX_LABELS, *EDGE_LABELS)
 # empty. The test asserts that instead of their plans.
 DEFAULT_LABEL_TABLES = ('_ag_label_vertex', '_ag_label_edge')
 
-# Calls whose job is a read or a delete of a whole label. Asserted by name.
-WHOLE_GRAPH = frozenset(
-    {
-        'clear_data[all groups]',  # MATCH (n:L) DETACH DELETE n
-        'remove_communities[all groups]',  # MATCH (c:Community) DETACH DELETE c
-        'get_community_clusters[all groups]',  # the distinct group ids of all entities
-    }
+# Calls whose plans are not checked. Asserted by name; they run last.
+UNPLANNED = (
+    'graph_ops.clear_data[all groups]',  # MATCH (n:L) DETACH DELETE n
+    'graph_ops.remove_communities[all groups]',  # MATCH (c:Community) DETACH DELETE c
+    'graph_ops.get_community_clusters[all groups]',  # the group ids of all entities
+    'graph_ops.delete_all_indexes',  # DROP INDEX
+    'graph_ops.build_indices_and_constraints',  # CREATE INDEX
 )
 
-GROUP = 'homelab'
+# The graph of the group is the graph of the workload. A new name for each run,
+# as the fixture drops each graph that the driver made.
+GROUP = unique_name('plans')
 NOW = datetime(2026, 11, 9, 3, 0, tzinfo=UTC)
 # Rows of filler on every label, so that a full read costs more than an index
 # lookup. Measured in Stage A: on 4 edges the planner read the whole edge table
 # through an unrelated index although the start_id index served the query.
 FILLER = 1000
 
+# (operation object, driver of the group, seed)
 Call = Callable[[Any, AGEDriver, dict[str, Any]], Awaitable[Any]]
 
 ENTITY_FILTER = SearchFilters(node_labels=['Person'])
@@ -95,320 +101,260 @@ EDGE_FILTER = SearchFilters(
 )
 
 
-def _operations() -> dict[str, Call]:
-    """``{name: call}`` for every method of the graph-operations interface."""
+def _ends(s: dict[str, Any]) -> SearchFilters:
+    return EDGE_FILTER.model_copy(
+        update={
+            'edge_source_node_uuids': [s['alice'].uuid],
+            'edge_target_node_uuids': [s['bob'].uuid],
+        }
+    )
+
+
+def _new_entity() -> EntityNode:
+    return EntityNode(
+        name='new', group_id=GROUP, labels=['Person'], created_at=NOW, name_embedding=axis(9)
+    )
+
+
+async def _bulk(d: AGEDriver, write: Callable[[Any], Awaitable[None]]) -> None:
+    """A bulk write in the transaction of ``execute_write``, as graphiti sends it."""
+    await d.execute_write(write)
+
+
+def _episode_record(episode: EpisodicNode) -> dict[str, Any]:
+    """bulk_utils.add_nodes_and_edges_bulk_tx: the episode as a dict."""
+    record = dict(episode)
+    record['source'] = str(record['source'].value)
+    record.pop('labels', None)
+    return record
+
+
+def _vertex_calls(prop: str, new: Callable[[], Any], seeded: str) -> dict[str, Call]:
+    """The calls of the methods that the four node operation classes share."""
     g = GROUP
-
-    def new_entity() -> EntityNode:
-        node = EntityNode(name='new', group_id=g, labels=['Person'], created_at=NOW)
-        node.name_embedding = axis(9)
-        return node
-
     absent = str(uuid4())
     return {
-        'node_save': lambda o, d, s: o.node_save(new_entity(), d),
-        'node_delete': lambda o, d, s: o.node_delete(
-            EntityNode(uuid=absent, name='x', group_id=g), d
+        f'{prop}.save': lambda o, d, s: o.save(d, new()),
+        f'{prop}.save_bulk': lambda o, d, s: o.save_bulk(d, [new(), new()]),
+        f'{prop}.delete': lambda o, d, s: o.delete(d, new().model_copy(update={'uuid': absent})),
+        f'{prop}.delete_by_group_id': lambda o, d, s: o.delete_by_group_id(d, 'absent'),
+        f'{prop}.delete_by_uuids': lambda o, d, s: o.delete_by_uuids(d, [absent], g),
+        f'{prop}.get_by_uuid': lambda o, d, s: o.get_by_uuid(d, s[seeded].uuid, g),
+        f'{prop}.get_by_uuids': lambda o, d, s: o.get_by_uuids(d, [s[seeded].uuid, absent], g),
+        f'{prop}.get_by_group_ids': _all(
+            lambda o, d, s: o.get_by_group_ids(d, [g], 5),
+            lambda o, d, s: o.get_by_group_ids(d, [g], 2, s[seeded].uuid),
         ),
-        'node_save_bulk': lambda o, d, s: o.node_save_bulk(
-            None, d, None, [new_entity(), new_entity()]
-        ),
-        'node_update_bulk': lambda o, d, s: o.node_update_bulk(
-            None, d, None, [s['alice'], new_entity()]
-        ),
-        'node_delete_by_group_id': lambda o, d, s: o.node_delete_by_group_id(None, d, 'absent'),
-        'node_delete_by_uuids': lambda o, d, s: o.node_delete_by_uuids(None, d, [absent]),
-        'node_get_by_uuid': lambda o, d, s: o.node_get_by_uuid(None, d, s['alice'].uuid),
-        'node_get_by_uuids': lambda o, d, s: o.node_get_by_uuids(
-            None, d, [s['alice'].uuid, s['bob'].uuid], g
-        ),
-        'node_get_by_group_ids': lambda o, d, s: o.node_get_by_group_ids(
-            None, d, [g], 2, s['bob'].uuid
-        ),
-        'node_get_by_names': lambda o, d, s: o.node_get_by_names(None, d, ['Alice', 'Bob'], [g]),
-        'node_get_by_attribute_values': lambda o, d, s: o.node_get_by_attribute_values(
-            None, d, g, {'age': 30}, ['Person'], 5
-        ),
-        'node_load_embeddings': lambda o, d, s: o.node_load_embeddings(s['alice'], d),
-        'node_load_embeddings_bulk': lambda o, d, s: o.node_load_embeddings_bulk(
-            d, [s['alice'], s['bob']]
-        ),
-        'episodic_node_save': lambda o, d, s: o.episodic_node_save(_episode('new', NOW), d),
-        'episodic_node_delete': lambda o, d, s: o.episodic_node_delete(
-            _episode('x', NOW, uuid=absent), d
-        ),
-        'episodic_node_save_bulk': lambda o, d, s: o.episodic_node_save_bulk(
-            None, d, None, [_episode('b1', NOW), _episode('b2', NOW)]
-        ),
-        'episodic_edge_save_bulk': lambda o, d, s: o.episodic_edge_save_bulk(
-            None,
-            d,
-            None,
-            [_mentions(s['episode_2'], s['carol']).model_dump()],
-        ),
-        'episodic_node_delete_by_group_id': lambda o, d, s: o.episodic_node_delete_by_group_id(
-            None, d, 'absent'
-        ),
-        'episodic_node_delete_by_uuids': lambda o, d, s: o.episodic_node_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'episodic_node_get_by_uuid': lambda o, d, s: o.episodic_node_get_by_uuid(
-            None, d, s['episode_1'].uuid
-        ),
-        'episodic_node_get_by_uuids': lambda o, d, s: o.episodic_node_get_by_uuids(
-            None, d, [s['episode_1'].uuid, s['episode_2'].uuid]
-        ),
-        'episodic_node_get_by_group_ids': lambda o, d, s: o.episodic_node_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'retrieve_episodes': _all(
-            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, [g], EpisodeType.message),
-            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, [g], None, 'saga'),
-        ),
-        'community_node_save': lambda o, d, s: o.community_node_save(_community('new'), d),
-        'community_node_delete': lambda o, d, s: o.community_node_delete(
-            _community('x', uuid=absent), d
-        ),
-        'community_node_save_bulk': lambda o, d, s: o.community_node_save_bulk(
-            None, d, None, [_community('b1'), _community('b2')]
-        ),
-        'community_node_delete_by_group_id': lambda o, d, s: o.community_node_delete_by_group_id(
-            None, d, 'absent'
-        ),
-        'community_node_delete_by_uuids': lambda o, d, s: o.community_node_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'community_node_get_by_uuid': lambda o, d, s: o.community_node_get_by_uuid(
-            None, d, s['community'].uuid
-        ),
-        'community_node_get_by_uuids': lambda o, d, s: o.community_node_get_by_uuids(
-            None, d, [s['community'].uuid]
-        ),
-        'community_node_get_by_group_ids': lambda o, d, s: o.community_node_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'saga_node_save': lambda o, d, s: o.saga_node_save(_saga('new'), d),
-        'saga_node_delete': lambda o, d, s: o.saga_node_delete(_saga('x', uuid=absent), d),
-        'saga_node_save_bulk': lambda o, d, s: o.saga_node_save_bulk(
-            None, d, None, [_saga('b1'), _saga('b2')]
-        ),
-        'saga_node_delete_by_group_id': lambda o, d, s: o.saga_node_delete_by_group_id(
-            None, d, 'absent'
-        ),
-        'saga_node_delete_by_uuids': lambda o, d, s: o.saga_node_delete_by_uuids(None, d, [absent]),
-        'saga_node_get_by_uuid': lambda o, d, s: o.saga_node_get_by_uuid(None, d, s['saga'].uuid),
-        'saga_node_get_by_uuids': lambda o, d, s: o.saga_node_get_by_uuids(
-            None, d, [s['saga'].uuid]
-        ),
-        'saga_node_get_by_group_ids': lambda o, d, s: o.saga_node_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'saga_get_previous_episode_uuid': lambda o, d, s: o.saga_get_previous_episode_uuid(
-            d, s['saga'].uuid, s['episode_2'].uuid
-        ),
-        'saga_get_episode_contents': _all(
-            lambda o, d, s: o.saga_get_episode_contents(d, s['saga'].uuid),
-            lambda o, d, s: o.saga_get_episode_contents(d, s['saga'].uuid, NOW - timedelta(days=9)),
-        ),
-        'edge_save': lambda o, d, s: o.edge_save(_relates(s['alice'], s['carol']), d),
-        'edge_delete': lambda o, d, s: o.edge_delete(_relates(s['alice'], s['bob'], absent), d),
-        # 🚨 Not bob -> alice: with alice -> bob that is a pair with two edges, and
-        # graphiti's label_propagation then swaps their communities forever
-        # (get_community_clusters, also on FalkorDB).
-        'edge_save_bulk': lambda o, d, s: o.edge_save_bulk(
-            None, d, None, [_relates(s['carol'], s['carol']).model_dump()]
-        ),
-        'edge_update_bulk': lambda o, d, s: o.edge_update_bulk(
-            None, d, None, [s['knows'].model_dump()]
-        ),
-        'edge_delete_by_uuids': lambda o, d, s: o.edge_delete_by_uuids(None, d, [absent]),
-        'edge_get_by_uuid': lambda o, d, s: o.edge_get_by_uuid(None, d, s['knows'].uuid),
-        'edge_get_by_uuids': lambda o, d, s: o.edge_get_by_uuids(None, d, [s['knows'].uuid]),
-        'edge_get_by_group_ids': lambda o, d, s: o.edge_get_by_group_ids(None, d, [g], 5, None),
-        'edge_load_embeddings': lambda o, d, s: o.edge_load_embeddings(s['knows'], d),
-        'edge_load_embeddings_bulk': lambda o, d, s: o.edge_load_embeddings_bulk(d, [s['knows']]),
-        'episodic_edge_save': lambda o, d, s: o.episodic_edge_save(
-            _mentions(s['episode_2'], s['alice']), d
-        ),
-        'episodic_edge_delete': lambda o, d, s: o.episodic_edge_delete(
-            _mentions(s['episode_1'], s['alice'], absent), d
-        ),
-        'episodic_edge_delete_by_uuids': lambda o, d, s: o.episodic_edge_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'episodic_edge_get_by_uuid': lambda o, d, s: o.episodic_edge_get_by_uuid(
-            None, d, s['mention'].uuid
-        ),
-        'episodic_edge_get_by_uuids': lambda o, d, s: o.episodic_edge_get_by_uuids(
-            None, d, [s['mention'].uuid]
-        ),
-        'episodic_edge_get_by_group_ids': lambda o, d, s: o.episodic_edge_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'community_edge_save': lambda o, d, s: o.community_edge_save(
-            _member(s['community'], s['bob']), d
-        ),
-        'community_edge_delete': lambda o, d, s: o.community_edge_delete(
-            _member(s['community'], s['bob'], absent), d
-        ),
-        'community_edge_delete_by_uuids': lambda o, d, s: o.community_edge_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'community_edge_get_by_uuid': lambda o, d, s: o.community_edge_get_by_uuid(
-            None, d, s['member'].uuid
-        ),
-        'community_edge_get_by_uuids': lambda o, d, s: o.community_edge_get_by_uuids(
-            None, d, [s['member'].uuid]
-        ),
-        'community_edge_get_by_group_ids': lambda o, d, s: o.community_edge_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'has_episode_edge_save': lambda o, d, s: o.has_episode_edge_save(
-            _has_episode(s['saga'], s['episode_2']), d
-        ),
-        'has_episode_edge_delete': lambda o, d, s: o.has_episode_edge_delete(
-            _has_episode(s['saga'], s['episode_1'], absent), d
-        ),
-        'has_episode_edge_save_bulk': lambda o, d, s: o.has_episode_edge_save_bulk(
-            None, d, None, [_has_episode(s['saga'], s['episode_2'])]
-        ),
-        'has_episode_edge_delete_by_uuids': lambda o, d, s: o.has_episode_edge_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'has_episode_edge_get_by_uuid': lambda o, d, s: o.has_episode_edge_get_by_uuid(
-            None, d, s['has_episode'].uuid
-        ),
-        'has_episode_edge_get_by_uuids': lambda o, d, s: o.has_episode_edge_get_by_uuids(
-            None, d, [s['has_episode'].uuid]
-        ),
-        'has_episode_edge_get_by_group_ids': lambda o, d, s: o.has_episode_edge_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'next_episode_edge_save': lambda o, d, s: o.next_episode_edge_save(
-            _next(s['episode_2'], s['episode_1']), d
-        ),
-        'next_episode_edge_delete': lambda o, d, s: o.next_episode_edge_delete(
-            _next(s['episode_1'], s['episode_2'], absent), d
-        ),
-        'next_episode_edge_save_bulk': lambda o, d, s: o.next_episode_edge_save_bulk(
-            None, d, None, [_next(s['episode_2'], s['episode_1'])]
-        ),
-        'next_episode_edge_delete_by_uuids': lambda o, d, s: o.next_episode_edge_delete_by_uuids(
-            None, d, [absent]
-        ),
-        'next_episode_edge_get_by_uuid': lambda o, d, s: o.next_episode_edge_get_by_uuid(
-            None, d, s['next'].uuid
-        ),
-        'next_episode_edge_get_by_uuids': lambda o, d, s: o.next_episode_edge_get_by_uuids(
-            None, d, [s['next'].uuid]
-        ),
-        'next_episode_edge_get_by_group_ids': lambda o, d, s: o.next_episode_edge_get_by_group_ids(
-            None, d, [g], 5, None
-        ),
-        'get_mentioned_nodes': lambda o, d, s: o.get_mentioned_nodes(d, [s['episode_1']]),
-        'get_communities_by_nodes': lambda o, d, s: o.get_communities_by_nodes(d, [s['alice']]),
-        'clear_data': lambda o, d, s: o.clear_data(d, ['absent']),
-        'get_community_clusters': lambda o, d, s: o.get_community_clusters(d, [g]),
-        'remove_communities': lambda o, d, s: o.remove_communities(d, ['absent']),
-        'determine_entity_community': _all(
-            lambda o, d, s: o.determine_entity_community(d, s['alice']),
-            lambda o, d, s: o.determine_entity_community(d, s['carol']),
-        ),
-        'episodic_node_get_by_entity_node_uuid': lambda o, d, s: (
-            o.episodic_node_get_by_entity_node_uuid(None, d, s['alice'].uuid)
-        ),
-        'community_node_load_name_embedding': lambda o, d, s: o.community_node_load_name_embedding(
-            s['community'], d
-        ),
-        'edge_get_between_nodes': lambda o, d, s: o.edge_get_between_nodes(
-            None, d, s['alice'].uuid, s['bob'].uuid
-        ),
-        'edge_get_by_node_uuid': lambda o, d, s: o.edge_get_by_node_uuid(None, d, s['bob'].uuid),
-        # Last, as they delete whole labels. The cluster call after the deletes:
-        # on the filler it would read each of 2,000 clusters with its own query.
-        'clear_data[all groups]': lambda o, d, s: o.clear_data(d, None),
-        'remove_communities[all groups]': lambda o, d, s: o.remove_communities(d, None),
-        'get_community_clusters[all groups]': lambda o, d, s: o.get_community_clusters(d, None),
     }
 
 
-def _searches() -> dict[str, Call]:
-    """``{name: call}`` for every method of the search interface."""
+def _edge_calls(prop: str, new: Callable[[dict[str, Any]], Any], seeded: str) -> dict[str, Call]:
+    """The calls of the methods that the five edge operation classes share."""
+    g = GROUP
+    absent = str(uuid4())
+    return {
+        f'{prop}.save': lambda o, d, s: o.save(d, new(s)),
+        f'{prop}.save_bulk': lambda o, d, s: o.save_bulk(d, [new(s)]),
+        f'{prop}.delete': lambda o, d, s: o.delete(d, new(s).model_copy(update={'uuid': absent})),
+        f'{prop}.delete_by_group_id': lambda o, d, s: o.delete_by_group_id(d, 'absent'),
+        f'{prop}.delete_by_uuids': lambda o, d, s: o.delete_by_uuids(d, [absent], g),
+        f'{prop}.get_by_uuid': lambda o, d, s: o.get_by_uuid(d, s[seeded].uuid, g),
+        f'{prop}.get_by_uuids': lambda o, d, s: o.get_by_uuids(d, [s[seeded].uuid, absent], g),
+        f'{prop}.get_by_group_ids': _all(
+            lambda o, d, s: o.get_by_group_ids(d, [g], 5),
+            lambda o, d, s: o.get_by_group_ids(d, [g], 2, s[seeded].uuid),
+        ),
+    }
+
+
+def _workload() -> dict[str, Call]:
+    """``{'<property>.<method>[variant]': call}`` for every public method of the 11
+    operation objects. The searches come first, the ``UNPLANNED`` calls last."""
     g = GROUP
     return {
-        'edge_fulltext_search': _all(
+        # search_ops
+        'search_ops.edge_fulltext_search': _all(
             lambda o, d, s: o.edge_fulltext_search(d, 'Alice knows', SearchFilters(), [g], 5),
             lambda o, d, s: o.edge_fulltext_search(d, 'Alice knows', EDGE_FILTER, [g], 5),
         ),
-        'edge_similarity_search': _all(
-            lambda o, d, s: o.edge_similarity_search(
-                d, axis(5), None, None, SearchFilters(), [g], 5, 0.6
-            ),
-            lambda o, d, s: o.edge_similarity_search(
-                d, axis(5), s['alice'].uuid, s['bob'].uuid, EDGE_FILTER, [g], 5, 0.6
-            ),
+        'search_ops.edge_similarity_search': _all(
+            lambda o, d, s: o.edge_similarity_search(d, axis(5), SearchFilters(), [g], 5, 0.6),
+            lambda o, d, s: o.edge_similarity_search(d, axis(5), _ends(s), [g], 5, 0.6),
         ),
-        'node_fulltext_search': _all(
+        'search_ops.node_fulltext_search': _all(
             lambda o, d, s: o.node_fulltext_search(d, 'Alice', SearchFilters(), [g], 5),
             lambda o, d, s: o.node_fulltext_search(d, 'Alice', ENTITY_FILTER, [g], 5),
         ),
-        'node_similarity_search': _all(
+        'search_ops.node_similarity_search': _all(
             lambda o, d, s: o.node_similarity_search(d, axis(0), SearchFilters(), [g], 5, 0.6),
             lambda o, d, s: o.node_similarity_search(d, axis(0), ENTITY_FILTER, [g], 5, 0.6),
         ),
-        'episode_fulltext_search': lambda o, d, s: o.episode_fulltext_search(
-            d, 'message', SearchFilters(), [g], 5
+        'search_ops.episode_fulltext_search': lambda o, d, s: o.episode_fulltext_search(
+            d, 'message', [g], 5
         ),
-        'edge_bfs_search': lambda o, d, s: o.edge_bfs_search(
+        'search_ops.edge_bfs_search': lambda o, d, s: o.edge_bfs_search(
             d, [s['alice'].uuid, s['episode_1'].uuid], 3, EDGE_FILTER, [g], 5
         ),
-        'node_bfs_search': lambda o, d, s: o.node_bfs_search(
+        'search_ops.node_bfs_search': lambda o, d, s: o.node_bfs_search(
             d, [s['alice'].uuid, s['episode_1'].uuid], ENTITY_FILTER, 3, [g], 5
         ),
-        'community_fulltext_search': lambda o, d, s: o.community_fulltext_search(
+        'search_ops.community_fulltext_search': lambda o, d, s: o.community_fulltext_search(
             d, 'friends', [g], 5
         ),
-        'community_similarity_search': lambda o, d, s: o.community_similarity_search(
+        'search_ops.community_similarity_search': lambda o, d, s: o.community_similarity_search(
             d, axis(7), [g], 5, 0.6
         ),
-        'get_embeddings_for_communities': lambda o, d, s: o.get_embeddings_for_communities(
-            d, [s['community']]
+        'search_ops.get_embeddings_for_nodes': lambda o, d, s: o.get_embeddings_for_nodes(
+            d, [s['alice'], s['bob']]
         ),
-        'node_distance_reranker': lambda o, d, s: o.node_distance_reranker(
+        'search_ops.get_embeddings_for_edges': lambda o, d, s: o.get_embeddings_for_edges(
+            d, [s['knows']]
+        ),
+        'search_ops.get_embeddings_for_communities': lambda o, d, s: (
+            o.get_embeddings_for_communities(d, [s['community']])
+        ),
+        'search_ops.get_node_distance_records': lambda o, d, s: o.get_node_distance_records(
             d, [s['bob'].uuid, s['carol'].uuid], s['alice'].uuid
         ),
-        'episode_mentions_reranker': lambda o, d, s: o.episode_mentions_reranker(
-            d, [[s['alice'].uuid, s['bob'].uuid]]
+        'search_ops.get_episode_mention_counts': lambda o, d, s: o.get_episode_mention_counts(
+            d, [s['alice'].uuid, s['bob'].uuid]
         ),
-        'build_node_search_filters': lambda o, d, s: _sync(
-            o.build_node_search_filters(ENTITY_FILTER)
+        # entity_node_ops
+        **_vertex_calls('entity_node_ops', _new_entity, 'alice'),
+        'entity_node_ops.get_by_group_ids[with embeddings]': lambda o, d, s: o.get_by_group_ids(
+            d, [g], 5, None, True
         ),
-        'build_edge_search_filters': lambda o, d, s: _sync(
-            o.build_edge_search_filters(EDGE_FILTER)
+        'entity_node_ops.get_by_names': lambda o, d, s: o.get_by_names(d, ['Alice', 'Bob'], [g]),
+        'entity_node_ops.get_by_attribute_values': lambda o, d, s: o.get_by_attribute_values(
+            d, g, {'age': 30}, ['Person'], 5
+        ),
+        'entity_node_ops.load_embeddings': lambda o, d, s: o.load_embeddings(d, s['alice'], g),
+        'entity_node_ops.load_embeddings_bulk': lambda o, d, s: o.load_embeddings_bulk(
+            d, [s['alice'], s['bob']], g
+        ),
+        'entity_node_ops.get_episode_mention_count': lambda o, d, s: o.get_episode_mention_count(
+            d, s['alice'].uuid, g
+        ),
+        # episode_node_ops
+        **_vertex_calls('episode_node_ops', lambda: _episode('new', NOW), 'episode_1'),
+        'episode_node_ops.get_by_entity_node_uuid': lambda o, d, s: o.get_by_entity_node_uuid(
+            d, s['alice'].uuid, g
+        ),
+        'episode_node_ops.retrieve_episodes': _all(
+            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, 'message', group_ids=[g]),
+            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, None, 'saga', group_ids=[g]),
+        ),
+        # community_node_ops
+        **_vertex_calls('community_node_ops', lambda: _community('new'), 'community'),
+        'community_node_ops.load_name_embedding': lambda o, d, s: o.load_name_embedding(
+            d, s['community'], g
+        ),
+        # saga_node_ops
+        **_vertex_calls('saga_node_ops', lambda: _saga('new'), 'saga'),
+        'saga_node_ops.get_by_name': lambda o, d, s: o.get_by_name(d, 'saga', g),
+        'saga_node_ops.get_previous_episode_uuid': lambda o, d, s: o.get_previous_episode_uuid(
+            d, s['saga'].uuid, s['episode_2'].uuid, g
+        ),
+        'saga_node_ops.get_episodes_for_summary': _all(
+            lambda o, d, s: o.get_episodes_for_summary(d, s['saga'].uuid, g, None, 5),
+            lambda o, d, s: o.get_episodes_for_summary(
+                d, s['saga'].uuid, g, NOW - timedelta(days=9), 5
+            ),
+        ),
+        # entity_edge_ops. 🚨 Not bob -> alice: with alice -> bob that is a pair
+        # with two edges, and graphiti's label_propagation then swaps their
+        # communities forever (get_community_clusters, also on FalkorDB).
+        **_edge_calls('entity_edge_ops', lambda s: _relates(s['carol'], s['carol']), 'knows'),
+        'entity_edge_ops.get_by_group_ids[with embeddings]': lambda o, d, s: o.get_by_group_ids(
+            d, [g], 5, None, True
+        ),
+        'entity_edge_ops.get_between_nodes': lambda o, d, s: o.get_between_nodes(
+            d, s['alice'].uuid, s['bob'].uuid, g
+        ),
+        'entity_edge_ops.get_by_node_uuid': lambda o, d, s: o.get_by_node_uuid(d, s['bob'].uuid, g),
+        'entity_edge_ops.load_embeddings': lambda o, d, s: o.load_embeddings(d, s['knows'], g),
+        'entity_edge_ops.load_embeddings_bulk': lambda o, d, s: o.load_embeddings_bulk(
+            d, [s['knows']], g
+        ),
+        # the other four edge operation objects
+        **_edge_calls(
+            'episodic_edge_ops', lambda s: _mentions(s['episode_2'], s['carol']), 'mention'
+        ),
+        **_edge_calls('community_edge_ops', lambda s: _member(s['community'], s['bob']), 'member'),
+        **_edge_calls(
+            'has_episode_edge_ops', lambda s: _has_episode(s['saga'], s['episode_2']), 'has_episode'
+        ),
+        **_edge_calls(
+            'next_episode_edge_ops', lambda s: _next(s['episode_2'], s['episode_1']), 'next'
+        ),
+        # graph_ops
+        'graph_ops.add_nodes_and_edges_bulk': lambda o, d, s: _bulk(
+            d,
+            lambda tx: _add_bulk(o, d, tx, s),
+        ),
+        'graph_ops.update_entity_nodes_bulk': lambda o, d, s: _bulk(
+            d,
+            lambda tx: _update_nodes_bulk(o, d, tx, s),
+        ),
+        'graph_ops.update_entity_edges_bulk': lambda o, d, s: _bulk(
+            d,
+            lambda tx: _update_edges_bulk(o, d, tx, s),
+        ),
+        'graph_ops.get_group_ids_by_uuid': _all(
+            lambda o, d, s: o.get_group_ids_by_uuid(d, 'Entity', s['alice'].uuid),
+            lambda o, d, s: o.get_group_ids_by_uuid(d, 'Saga', s['saga'].uuid),
+        ),
+        'graph_ops.retrieve_episodes': _all(
+            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, [g], EpisodeType.message),
+            lambda o, d, s: o.retrieve_episodes(d, NOW, 3, [g], None, 'saga'),
+        ),
+        'graph_ops.get_mentioned_nodes': lambda o, d, s: o.get_mentioned_nodes(d, [s['episode_1']]),
+        'graph_ops.get_communities_by_nodes': lambda o, d, s: o.get_communities_by_nodes(
+            d, [s['alice']]
+        ),
+        'graph_ops.clear_data': lambda o, d, s: o.clear_data(d, ['absent']),
+        'graph_ops.get_community_clusters': lambda o, d, s: o.get_community_clusters(d, [g]),
+        'graph_ops.remove_communities': lambda o, d, s: o.remove_communities(d, ['absent']),
+        # Last, as they delete whole labels or change the indexes. The cluster
+        # call after the deletes: on the filler it would read each of 2,000
+        # clusters with its own query.
+        'graph_ops.clear_data[all groups]': lambda o, d, s: o.clear_data(d, None),
+        'graph_ops.remove_communities[all groups]': lambda o, d, s: o.remove_communities(d, None),
+        'graph_ops.get_community_clusters[all groups]': lambda o, d, s: o.get_community_clusters(
+            d, None
+        ),
+        'graph_ops.delete_all_indexes': lambda o, d, s: o.delete_all_indexes(d),
+        'graph_ops.build_indices_and_constraints': lambda o, d, s: o.build_indices_and_constraints(
+            d
         ),
     }
 
 
-# Methods that send no statement: they build filters for a caller.
-NO_STATEMENT = frozenset({'build_node_search_filters', 'build_edge_search_filters'})
+async def _add_bulk(o: Any, d: AGEDriver, tx: Any, s: dict[str, Any]) -> None:
+    episode = _episode('bulk', NOW)
+    node = await _entity_node_record(_new_entity(), None)  # type: ignore[arg-type]
+    edge = await _entity_edge_record(_relates(s['carol'], s['carol']), None)  # type: ignore[arg-type]
+    await o.add_nodes_and_edges_bulk(
+        d, tx, [_episode_record(episode)], [_mentions(episode, s['carol'])], [node], [edge]
+    )
 
-# The parameters that graphiti sends with each reviewed text of the generic path.
-_GENERIC_PARAMS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
-    'graphiti_core.graphiti.Graphiti._find_saga': lambda s: {
-        'name': s['saga'].name,
-        'group_id': GROUP,
-    },
-    'graphiti_core.graphiti.Graphiti.remove_episode': lambda s: {
-        'uuid': s['alice'].uuid,
-        'group_id': GROUP,
-    },
-}
+
+async def _update_nodes_bulk(o: Any, d: AGEDriver, tx: Any, s: dict[str, Any]) -> None:
+    nodes = [await _entity_node_record(n, None) for n in (s['alice'], _new_entity())]  # type: ignore[arg-type]
+    await o.update_entity_nodes_bulk(d, tx, nodes)
+
+
+async def _update_edges_bulk(o: Any, d: AGEDriver, tx: Any, s: dict[str, Any]) -> None:
+    edge = await _entity_edge_record(s['knows'], None)  # type: ignore[arg-type]
+    await o.update_entity_edges_bulk(d, tx, [edge])
+
+
+# The parameters that graphiti sends with each reviewed text of the generic
+# path. From graphiti-core 1.0 graphiti sends no text there: each 0.32 text is
+# an operation method now.
+_GENERIC_PARAMS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
 # The MCP get_status tool counts every vertex of the graph by design.
 WHOLE_GRAPH_GENERIC = frozenset({'mcp_server.graphiti_mcp_server.get_status'})
-
-
-async def _sync(value: Any) -> Any:
-    return value
 
 
 def _all(*calls: Call) -> Call:
@@ -511,7 +457,7 @@ def _next(source: EpisodicNode, target: EpisodicNode, uuid: str | None = None) -
 
 
 async def _seed(driver: AGEDriver) -> dict[str, Any]:
-    """A small group graph through the interfaces, and filler on every label."""
+    """A small group graph through the operation objects, and filler on every label."""
     people = {}
     for index, name in enumerate(('Alice', 'Bob', 'Carol')):
         node = EntityNode(
@@ -523,22 +469,26 @@ async def _seed(driver: AGEDriver) -> dict[str, Any]:
             attributes={'age': 30 + index},
         )
         node.name_embedding = axis(index)
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)
         people[name.lower()] = node
     episode_1 = _episode('one', NOW - timedelta(days=2))
     episode_2 = _episode('two', NOW - timedelta(days=1))
     community = _community('friends')
     saga = _saga('saga')
-    for node in (episode_1, episode_2, community, saga):
-        await node.save(driver)
+    await driver.episode_node_ops.save_bulk(driver, [episode_1, episode_2])
+    await driver.community_node_ops.save(driver, community)
+    await driver.saga_node_ops.save(driver, saga)
     knows = _relates(people['alice'], people['bob'])
     likes = _relates(people['bob'], people['carol'])
     mention = _mentions(episode_1, people['alice'])
     member = _member(community, people['alice'])
     has_episode = _has_episode(saga, episode_1)
     following = _next(episode_1, episode_2)
-    for edge in (knows, likes, mention, member, has_episode, following):
-        await edge.save(driver)
+    await driver.entity_edge_ops.save_bulk(driver, [knows, likes])
+    await driver.episodic_edge_ops.save(driver, mention)
+    await driver.community_edge_ops.save(driver, member)
+    await driver.has_episode_edge_ops.save(driver, has_episode)
+    await driver.next_episode_edge_ops.save(driver, following)
 
     # Each filler edge is created with its two ends, in one statement for each
     # edge label: a MATCH of the ends by a computed uuid reads the label once
@@ -600,12 +550,24 @@ async def _seed(driver: AGEDriver) -> dict[str, Any]:
     }
 
 
-def _interface_methods(interface: type) -> set[str]:
+def _public_methods(base: type) -> set[str]:
     return {
         name
-        for name, member in vars(interface).items()
-        if inspect.isfunction(member) and not name.startswith('_')
+        for name, member in inspect.getmembers(base, inspect.isfunction)
+        if not name.startswith('_')
     }
+
+
+def _operation_bases() -> dict[str, type]:
+    """{property: graphiti base class} for the 11 abstract properties of GraphDriver."""
+    driver = AGEDriver()
+    bases = {}
+    for prop in GraphDriver.__abstractmethods__:
+        if not isinstance(getattr(GraphDriver, prop), property):
+            continue
+        ops_type = type(getattr(driver, prop))
+        bases[prop] = next(b for b in ops_type.__mro__ if b.__module__.startswith('graphiti_core'))
+    return bases
 
 
 def _plan(statement: str, args: Any) -> str:
@@ -655,44 +617,42 @@ def _default_label_rows(graph: str) -> int:
     return rows[0][0]
 
 
-def test_the_workload_calls_every_interface_method():
-    """🚨 A new interface method fails here until the workload calls it."""
-    calls = {name.split('[')[0] for name in _operations()}
-    assert calls == _interface_methods(GraphOperationsInterface)
-    assert set(_searches()) == _interface_methods(SearchInterface)
-    assert WHOLE_GRAPH <= set(_operations())
+def test_the_workload_calls_every_operation_method():
+    """🚨 A new method of graphiti's operation objects fails here until the
+    workload calls it."""
+    calls = {name.split('[')[0] for name in _workload()}
+    expected = {
+        f'{prop}.{method}'
+        for prop, base in _operation_bases().items()
+        for method in _public_methods(base)
+    }
+    assert calls == expected
+    assert tuple(_workload())[-len(UNPLANNED) :] == UNPLANNED
 
 
 async def test_every_statement_reads_its_labels_through_an_index(driver):
-    seed = await _seed(driver)
+    group_driver = driver.clone(GROUP)
+    seed = await _seed(group_driver)
     recorded: list[tuple[str, Any]] = []
     driver._store.statement_hooks.append(
         lambda statement, args, kind: recorded.append((statement, args)) if kind == 'own' else None
     )
 
-    workload = [
-        *((name, call, driver.graph_operations_interface) for name, call in _operations().items()),
-        *((name, call, driver.search_interface) for name, call in _searches().items()),
-    ]
-    # Searches first: the operations end with whole-graph deletes.
-    workload.sort(key=lambda entry: entry[2] is driver.graph_operations_interface)
-    # 🚨 The whole-graph deletes run last, as each plan below is read before them.
-    assert {name for name, _, _ in workload[-len(WHOLE_GRAPH) :]} == WHOLE_GRAPH
     silent = []
     problems = []
-    for name, call, interface in workload:
+    for name, call in _workload().items():
         recorded.clear()
-        await call(interface, driver, seed)
-        if not recorded and name not in NO_STATEMENT:
+        await call(getattr(group_driver, name.split('.')[0]), group_driver, seed)
+        if not recorded:
             silent.append(name)
-        if name in WHOLE_GRAPH:
+        if name in UNPLANNED:
             continue
         for statement, args in recorded:
             plan = _plan(statement, args)
             if 'Disabled: true' in plan or _unindexed_label_scans(plan):
                 problems.append(f'[{name}]\n{statement}\n{plan}')
     assert silent == [], f'sent no statement: {silent}'
-    assert _default_label_rows(driver.graph) == 0
+    assert _default_label_rows(group_driver.graph) == 0
     assert not problems, '\n\n'.join(problems)
 
 
@@ -703,7 +663,10 @@ def test_the_generic_workload_covers_every_reviewed_query():
 
 
 async def test_every_reviewed_graphiti_query_reads_its_labels_through_an_index(driver):
-    seed = await _seed(driver)
+    if not _GENERIC_PARAMS:
+        pytest.skip('graphiti-core sends no reviewed text that reads a label')
+    group_driver = driver.clone(GROUP)
+    seed = await _seed(group_driver)
     recorded: list[tuple[str, Any]] = []
     driver._store.statement_hooks.append(
         lambda statement, args, kind: (
@@ -714,7 +677,7 @@ async def test_every_reviewed_graphiti_query_reads_its_labels_through_an_index(d
     problems = []
     for name, params in _GENERIC_PARAMS.items():
         recorded.clear()
-        await driver.execute_query(REVIEWED_QUERIES[name], **params(seed))
+        await group_driver.execute_query(REVIEWED_QUERIES[name], **params(seed))
         assert len(recorded) == 1, name
         statement, args = recorded[0]
         plan = _plan(statement, args)

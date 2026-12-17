@@ -49,11 +49,12 @@ def _test_functions(path: pathlib.Path) -> list[ast.AsyncFunctionDef | ast.Funct
 
 
 def test_the_suite_is_the_release_that_is_installed(fetched):
-    """📌 0.32.0 is graphiti_core_version in the homelab role truenas-graphiti."""
+    """📌 1.0.0rc1 is the PyPI build of the v1.0.0 tag (no 1.0.0 is on PyPI). The
+    homelab role truenas-graphiti must pin the same graphiti_core_version."""
     installed = importlib.metadata.version('graphiti-core')
     source = tomllib.loads((fetched / 'graphiti-pyproject.toml').read_text())['project']['version']
 
-    assert installed == '0.32.0'
+    assert installed == '1.0.0rc1'
     assert source == installed
 
 
@@ -67,15 +68,36 @@ def test_the_census_names_every_test_of_the_suite_files(fetched):
     assert found == list(census.SUITE_TESTS)
 
 
-def test_every_suite_test_takes_the_shadowed_fixture(fetched):
-    for name in census.SUITE_FILES:
-        for function in _test_functions(fetched / name):
-            assert 'graph_driver' in [arg.arg for arg in function.args.args], function.name
+def test_every_suite_test_but_the_driverless_ones_takes_the_shadowed_fixture(fetched):
+    driverless = [
+        f'{name}::{function.name}'
+        for name in census.SUITE_FILES
+        for function in _test_functions(fetched / name)
+        if 'graph_driver' not in [arg.arg for arg in function.args.args]
+    ]
+
+    assert driverless == list(census.DRIVERLESS_TESTS)
+
+
+def test_no_other_file_takes_the_shadowed_fixture(fetched):
+    """🚨 A new graphiti test file with a driver test fails here until the census
+    selects it or names it in NOT_SELECTED."""
+    found = sorted(
+        str(path.relative_to(fetched))
+        for path in (fetched / 'tests').rglob('test_*.py')
+        if any(
+            'graph_driver' in [arg.arg for arg in function.args.args]
+            for function in _test_functions(path)
+        )
+    )
+
+    assert found == sorted(census.SUITE_FILES + census.NOT_SELECTED)
 
 
 def test_each_deselected_test_is_a_suite_test():
-    assert set(census.DESELECTED) <= set(census.SUITE_TESTS)
-    assert len(census.DESELECTED) == len(set(census.DESELECTED)) == 4
+    functions = {test.split('[')[0] for test in census.DESELECTED}
+    assert functions <= set(census.SUITE_TESTS)
+    assert len(census.DESELECTED) == len(set(census.DESELECTED)) == 22
 
 
 def test_the_fetch_lifted_exactly_the_falkordb_skips(fetched):
@@ -84,4 +106,10 @@ def test_the_fetch_lifted_exactly_the_falkordb_skips(fetched):
     assert (
         text.count('if False:  # AGE: lifted by ci/lift-falkordb-skips.py') == census.LIFTED_SKIPS
     )
-    assert 'if graph_driver.provider == GraphProvider.FALKORDB:' not in text
+    lines = [line.strip() for line in text.split('\n')]
+    assert not [
+        index
+        for index, line in enumerate(lines[:-1])
+        if line == 'if graph_driver.provider == GraphProvider.FALKORDB:'
+        and lines[index + 1].startswith('pytest.skip(')
+    ]
