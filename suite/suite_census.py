@@ -1,4 +1,4 @@
-"""The census of graphiti-core 1.0.0rc1's suite that the AGE gate runs.
+"""The census of the suite of graphiti-core 1.0.0 (commit 7a8efd5) that the AGE gate runs.
 
 ``suite/conftest.py`` runs and deselects by these lists, and
 ``tests/test_suite_pins.py`` checks them against the fetched suite. A graphiti
@@ -128,11 +128,11 @@ DESELECTED_ONE_GRAPH = (
     'tests/test_node_delete_int.py::test_node_namespace_batch_deletes[True-delete_by_group_id-saga-saga-saga_node_ops]',
 )
 
-# Tests that fail on every store in graphiti-core 1.0.0rc1, for a reason in the
+# Tests that fail on every store in graphiti-core 1.0.0, for a reason in the
 # test. Upstream's database job does not run them.
 DESELECTED_UPSTREAM_BROKEN = (
     # The three expect ValueError('Node with UUID ... not found'). No code of
-    # graphiti-core 1.0.0rc1 or of its MCP server raises that message: since
+    # graphiti-core 1.0.0 or of its MCP server raises that message: since
     # graphiti #1964 add_triplet resolves a node with an unknown UUID.
     'tests/test_add_triplet.py::test_add_triplet_invalid_source_uuid',
     'tests/test_add_triplet.py::test_add_triplet_invalid_target_uuid',

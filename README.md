@@ -1,7 +1,7 @@
 # graphiti-age-driver
 
 An [Apache AGE](https://age.apache.org/) graph driver for
-[graphiti-core](https://github.com/getzep/graphiti) 1.0.0 (PyPI `1.0.0rc1`).
+[graphiti-core](https://github.com/getzep/graphiti) 1.0.0 (tag `v1.0.0`, commit `7a8efd5`).
 
 It replaces graphiti's FalkorDB driver in a homelab deployment
 ([homelab#332](https://github.com/sirantd/homelab/issues/332)). The graphs move
@@ -28,8 +28,11 @@ is a later stage of homelab#332, in the homelab image build.
 graphiti-core is a peer dependency: install the driver into an environment
 that already has graphiti-core 1.0.0. Pin the driver by commit SHA.
 
-📌 PyPI has no `graphiti-core==1.0.0`. The build of the `v1.0.0` tag
-(commit `7a8efd5`) is `1.0.0rc1`, and the test extra pins that version.
+📌 PyPI has no `graphiti-core` 1.0.0 wheel: the upstream publish failed on
+2026-12-16. The test extra installs the commit of the `v1.0.0` tag (`7a8efd5`)
+from git. The pyproject of that commit says `1.0.0rc1`, so that is the
+installed version. Do not use the `1.0.0rc1` wheel of PyPI. When 1.0.0 is on
+PyPI, pin `==1.0.0`.
 
 ```python
 from graphiti_core import Graphiti
@@ -218,7 +221,7 @@ only the `graph_driver` fixture with this driver, in strict mode.
   puts one node in another group's graph.
   `tests/test_group_graphs.py` runs the assertions of
   `test_graphiti_retrieve_episodes` in the group graph.
-* 12 deselected tests fail on every store in graphiti-core 1.0.0rc1, for a
+* 12 deselected tests fail on every store in graphiti-core 1.0.0, for a
   reason in the test. 1 deselected test expects no `Entity` label, which
   FalkorDB also gives. 1 deselected test needs a real LLM.
 * `suite/suite_census.py` lists every suite test and each deselection with
@@ -291,8 +294,9 @@ AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest -v suite/test_shadow.py \
 
 The pins are in `pyproject.toml` (graphiti-core for the tests) and
 `ci/pins.env` (the PostgreSQL image, the AGE package, and graphiti's source
-tarball). `tests/test_suite_pins.py` fails when the graphiti-core pin and the
-fetched source disagree.
+tarball). `tests/test_suite_pins.py` fails when the installed graphiti-core is
+not the commit `GRAPHITI_REF` of `ci/pins.env`, or when the test extra names
+another commit.
 
 ⚠ PGDG moves superseded packages from `apt.postgresql.org` to
 `apt-archive.postgresql.org`. If `ci/fetch-age.sh` fails with a 404, point
