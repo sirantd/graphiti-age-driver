@@ -91,9 +91,12 @@ pool.
   property `labels`, without `Entity`. The label filters of a search read that
   property.
 * graphiti-core 1.0 stores a nested attribute value (a map, or a list that
-  holds a map or a list) as a JSON string, and decodes it when it reads. A
-  graph that graphiti-core 0.32 wrote holds such a value as an agtype map. The
-  read gives it back as a map, so both forms read correctly.
+  holds a map or a list) as a JSON string, and a read gives the JSON string
+  back, on every store. graphiti decodes it only when it extracts the
+  attributes of an entity type. A graph that graphiti-core 0.32 wrote holds
+  such a value as an agtype map, and a read gives it back as a map. ⚠ So
+  after the upgrade, one attribute reads as a map until a write of its node
+  changes it to a JSON string.
 * An episode has the property `episode_metadata` (a JSON string) from
   graphiti-core 1.0. An episode that graphiti-core 0.32 wrote has no such
   property, and it reads as `None`.
@@ -209,12 +212,15 @@ only the `graph_driver` fixture with this driver, in strict mode.
 * `ci/fetch-graphiti-suite.sh` fetches graphiti's tests from the pinned source
   tarball and lifts the 9 skips for the FalkorDB server
   (`ci/lift-falkordb-skips.py`). The driver only borrows the provider value.
-* 10 deselected tests save to the default graph and read a group graph, or
-  the reverse. They fail on FalkorDB for the same reason.
+* 8 deselected tests save to the default graph and read a group graph, or
+  the reverse. They fail on FalkorDB for the same reason. With the fixture on
+  the group graph, 6 of them pass; the 2 others save through a namespace that
+  puts one node in another group's graph.
   `tests/test_group_graphs.py` runs the assertions of
   `test_graphiti_retrieve_episodes` in the group graph.
-* 11 deselected tests fail on every store in graphiti-core 1.0.0rc1, for a
-  reason in the test. 1 deselected test needs a real LLM.
+* 12 deselected tests fail on every store in graphiti-core 1.0.0rc1, for a
+  reason in the test. 1 deselected test expects no `Entity` label, which
+  FalkorDB also gives. 1 deselected test needs a real LLM.
 * `suite/suite_census.py` lists every suite test and each deselection with
   its reason. `tests/test_suite_pins.py` checks the lists against the fetched
   suite, and fails when a new graphiti file takes `graph_driver`.
