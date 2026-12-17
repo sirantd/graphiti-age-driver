@@ -19,9 +19,14 @@ import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, NoReturn
+from unittest.mock import Mock
 
 import psycopg
 import pytest
+from graphiti_core.cross_encoder.client import CrossEncoderClient
+from graphiti_core.embedder.client import EmbedderClient
+from graphiti_core.graphiti import Graphiti
+from graphiti_core.llm_client import LLMRuntime
 
 from graphiti_age_driver import AGEDriver
 
@@ -97,6 +102,16 @@ async def throwaway_driver(prefix: str = 'test', **settings: Any) -> AsyncGenera
 async def driver():
     async with throwaway_driver() as instance:
         yield instance
+
+
+def offline_graphiti(driver: AGEDriver) -> Graphiti:
+    """A Graphiti on the driver with mock model clients: no model call can run."""
+    return Graphiti(
+        graph_driver=driver,
+        llm_runtime=Mock(spec=LLMRuntime),
+        embedder=Mock(spec=EmbedderClient),
+        cross_encoder=Mock(spec=CrossEncoderClient),
+    )
 
 
 def axis(index: int, dim: int = EMBEDDING_DIM, weight: float = 1.0) -> list[float]:

@@ -8,8 +8,9 @@ The driver reports ``GraphProvider.FALKORDB``, because graphiti-core's provider
 list is closed. This value selects what AGE needs. graphiti clones the driver
 for a single group, keeps one graph for each group, and stores timestamps as
 strings.
-graphiti's FalkorDB Cypher must never run, so the driver sets both of graphiti's
-interface objects and implements every method (``tests/test_surface.py``).
+graphiti's FalkorDB Cypher must never run, so the driver gives graphiti its own
+eleven operation objects (``entity_node_ops`` ... ``graph_ops``), and each of them
+overrides every public method of its graphiti base class (``tests/test_surface.py``).
 
 What still arrives at :meth:`AGEDriver.execute_query` is the generic query path.
 It runs portable Cypher only:
@@ -19,23 +20,37 @@ It runs portable Cypher only:
   query comes from a FalkorDB branch of graphiti that leaked past the
   interfaces, and it must fail loudly.
 * Every other text is compared with :data:`GENERIC_QUERIES`, the reviewed list
-  of graphiti-core 0.32.0 and of the MCP server. In strict mode an unknown text
-  is refused; otherwise it runs, with one warning for each distinct text.
+  of the MCP server. graphiti-core 1.0 sends no query of its own here. In
+  strict mode an unknown text is refused; otherwise it runs, with one warning
+  for each distinct text.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import random
 import re
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any, LiteralString, cast
 
 import psycopg
 from graphiti_core.driver.driver import GraphDriver, GraphDriverSession, GraphProvider
+from graphiti_core.driver.operations.community_edge_ops import CommunityEdgeOperations
+from graphiti_core.driver.operations.community_node_ops import CommunityNodeOperations
+from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
+from graphiti_core.driver.operations.entity_node_ops import EntityNodeOperations
+from graphiti_core.driver.operations.episode_node_ops import EpisodeNodeOperations
+from graphiti_core.driver.operations.episodic_edge_ops import EpisodicEdgeOperations
+from graphiti_core.driver.operations.graph_ops import GraphMaintenanceOperations
+from graphiti_core.driver.operations.has_episode_edge_ops import HasEpisodeEdgeOperations
+from graphiti_core.driver.operations.next_episode_edge_ops import NextEpisodeEdgeOperations
+from graphiti_core.driver.operations.saga_node_ops import SagaNodeOperations
+from graphiti_core.driver.operations.search_ops import SearchOperations
 from graphiti_core.driver.query_executor import Transaction
 from graphiti_core.utils.datetime_utils import convert_datetimes_to_strings
 from psycopg import errors
@@ -90,51 +105,17 @@ def _normalize(query: str) -> str:
 
 
 # The reviewed generic queries, by the function that sends each one outside the
-# two interfaces: graphiti-core 0.32.0, and the MCP server at the homelab ref
-# a61333ed (mcp-v1.1.4). ``tests/test_generic_path.py`` checks that graphiti-core still
-# sends each text, and ``tests/test_plans.py`` checks the plan of each one.
+# driver's operation objects: the MCP server at the homelab ref.
+# ``tests/test_plans.py`` checks the plan of each one.
 #
-# 📌 homelab#332 names only the saga lookup. graphiti-core has a second one:
-# remove_episode, the MCP delete_episode tool. From 0.32.0 the saga lookup is in
-# _find_saga, and the remove_episode count is scoped to the episode's group.
+# 📌 graphiti-core 0.32 sent two texts here (_find_saga, remove_episode). In 1.0
+# they are operation methods (saga_node_ops.get_by_name,
+# entity_node_ops.get_episode_mention_count), which the driver overrides.
 REVIEWED_QUERIES: dict[str, str] = {
-    # add_episode with a saga.
-    'graphiti_core.graphiti.Graphiti._find_saga': """
-            MATCH (s:Saga {name: $name, group_id: $group_id})
-            RETURN s.uuid AS uuid, s.name AS name, s.group_id AS group_id,
-                   s.created_at AS created_at, s.first_episode_uuid AS first_episode_uuid,
-                   s.last_episode_uuid AS last_episode_uuid
-            """,
-    # One count for each entity that the episode mentions, in the episode's group.
-    'graphiti_core.graphiti.Graphiti.remove_episode': (
-        'MATCH (e:Episodic {group_id: $group_id})-[:MENTIONS]->'
-        '(n:Entity {uuid: $uuid, group_id: $group_id}) '
-        'RETURN count(*) AS episode_count'
-    ),
     # The get_status tool, through session().run(). It counts the whole graph.
     'mcp_server.graphiti_mcp_server.get_status': 'MATCH (n) RETURN count(n) as count',
 }
 GENERIC_QUERIES: frozenset[str] = frozenset(_normalize(q) for q in REVIEWED_QUERIES.values())
-
-# The AGE form of each reviewed text with a pattern map. AGE compiles a pattern
-# map to `properties @> {...}`, which no btree index serves, so the text reads
-# the whole label. Each AGE form returns the same rows through a WHERE lookup.
-_AGE_FORMS: dict[str, str] = {
-    'graphiti_core.graphiti.Graphiti._find_saga': """
-            MATCH (s:Saga) WHERE s.name = $name AND s.group_id = $group_id
-            RETURN s.uuid AS uuid, s.name AS name, s.group_id AS group_id,
-                   s.created_at AS created_at, s.first_episode_uuid AS first_episode_uuid,
-                   s.last_episode_uuid AS last_episode_uuid
-            """,
-    'graphiti_core.graphiti.Graphiti.remove_episode': """
-            MATCH (n:Entity) WHERE n.uuid = $uuid AND n.group_id = $group_id
-            MATCH (e:Episodic)-[:MENTIONS]->(n) WHERE e.group_id = $group_id
-            RETURN count(*) AS episode_count
-            """,
-}
-_REWRITES: dict[str, str] = {
-    _normalize(REVIEWED_QUERIES[name]): form for name, form in _AGE_FORMS.items()
-}
 
 
 class UnsupportedQueryError(ValueError):
@@ -383,12 +364,6 @@ class AGEDriver(GraphDriver):
             self._owns_store = False
         self._store = _store
 
-        from .operations import AGEGraphOperations
-        from .search import AGESearchInterface
-
-        self.graph_operations_interface = AGEGraphOperations()
-        self.search_interface = AGESearchInterface()
-
     # ------------------------------------------------------------------
     # Graphs
     # ------------------------------------------------------------------
@@ -476,14 +451,20 @@ class AGEDriver(GraphDriver):
             pass
 
     async def build_indices_and_constraints(self, delete_existing: bool = False) -> None:
+        await self._build_indices(delete_existing)
+
+    async def delete_all_indexes(self) -> None:
+        await self._drop_indexes()
+
+    async def _build_indices(self, delete_existing: bool = False) -> None:
         """Create the graph and its indexes now. With ``delete_existing``, drop
         the driver's indexes first and create them again."""
         if delete_existing:
-            await self.delete_all_indexes()
+            await self._drop_indexes()
         self._store.ready_graphs.discard(self._database)
         await self._ready()
 
-    async def delete_all_indexes(self) -> None:
+    async def _drop_indexes(self) -> None:
         """Drop every index that the driver made on this graph. This includes
         the id index of each edge label. AGE's own indexes stay: the id index of
         each vertex label, and the start_id and end_id indexes of each edge label."""
@@ -491,6 +472,66 @@ class AGEDriver(GraphDriver):
         for name in index_names():
             await self._sql(f'DROP INDEX IF EXISTS "{self._database}"."{name}"')
         self._store.ready_graphs.discard(self._database)
+
+    async def _graph_exists(self, graph: str) -> bool:
+        """True if the AGE graph exists. The graph role cannot read
+        ``ag_catalog.ag_graph``, so this looks for the graph's vertex table."""
+        await self._store.open()
+        rows = await self._sql(
+            'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c '
+            'JOIN pg_catalog.pg_namespace AS s ON s.oid = c.relnamespace '
+            "WHERE s.nspname = %s AND c.relname = '_ag_label_vertex')",
+            (graph,),
+        )
+        return bool(rows[0][0])
+
+    # ------------------------------------------------------------------
+    # graphiti's operation objects
+    # ------------------------------------------------------------------
+
+    @property
+    def entity_node_ops(self) -> EntityNodeOperations:
+        return _operations().entity_node
+
+    @property
+    def episode_node_ops(self) -> EpisodeNodeOperations:
+        return _operations().episode_node
+
+    @property
+    def community_node_ops(self) -> CommunityNodeOperations:
+        return _operations().community_node
+
+    @property
+    def saga_node_ops(self) -> SagaNodeOperations:
+        return _operations().saga_node
+
+    @property
+    def entity_edge_ops(self) -> EntityEdgeOperations:
+        return _operations().entity_edge
+
+    @property
+    def episodic_edge_ops(self) -> EpisodicEdgeOperations:
+        return _operations().episodic_edge
+
+    @property
+    def community_edge_ops(self) -> CommunityEdgeOperations:
+        return _operations().community_edge
+
+    @property
+    def has_episode_edge_ops(self) -> HasEpisodeEdgeOperations:
+        return _operations().has_episode_edge
+
+    @property
+    def next_episode_edge_ops(self) -> NextEpisodeEdgeOperations:
+        return _operations().next_episode_edge
+
+    @property
+    def search_ops(self) -> SearchOperations:
+        return _operations().search
+
+    @property
+    def graph_ops(self) -> GraphMaintenanceOperations:
+        return _operations().graph
 
     # ------------------------------------------------------------------
     # Statements
@@ -629,7 +670,6 @@ class AGEDriver(GraphDriver):
         self, query: str, params: dict[str, Any], session: AGEDriverSession | None = None
     ) -> tuple[list[dict[str, Any]], list[str]]:
         self._check_generic(query)
-        query = _REWRITES.get(_normalize(query), query)
         params = {k: v for k, v in params.items() if k not in ('routing_', 'database_')}
         await self._ready()
         if session is not None and session.connection is not None:
@@ -677,3 +717,37 @@ class AGEDriver(GraphDriver):
 
     async def health_check(self) -> None:
         await self._rows('SELECT 1')
+
+
+@functools.cache
+def _operations() -> SimpleNamespace:
+    """The operation objects, made once and shared by every driver and clone.
+    They hold no state. The modules import this one, so the import waits for
+    the first use."""
+    from .operations import (
+        AGECommunityEdgeOperations,
+        AGECommunityNodeOperations,
+        AGEEntityEdgeOperations,
+        AGEEntityNodeOperations,
+        AGEEpisodeNodeOperations,
+        AGEEpisodicEdgeOperations,
+        AGEGraphMaintenanceOperations,
+        AGEHasEpisodeEdgeOperations,
+        AGENextEpisodeEdgeOperations,
+        AGESagaNodeOperations,
+    )
+    from .search import AGESearchOperations
+
+    return SimpleNamespace(
+        entity_node=AGEEntityNodeOperations(),
+        episode_node=AGEEpisodeNodeOperations(),
+        community_node=AGECommunityNodeOperations(),
+        saga_node=AGESagaNodeOperations(),
+        entity_edge=AGEEntityEdgeOperations(),
+        episodic_edge=AGEEpisodicEdgeOperations(),
+        community_edge=AGECommunityEdgeOperations(),
+        has_episode_edge=AGEHasEpisodeEdgeOperations(),
+        next_episode_edge=AGENextEpisodeEdgeOperations(),
+        search=AGESearchOperations(),
+        graph=AGEGraphMaintenanceOperations(),
+    )

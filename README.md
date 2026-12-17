@@ -1,7 +1,7 @@
 # graphiti-age-driver
 
 An [Apache AGE](https://age.apache.org/) graph driver for
-[graphiti-core](https://github.com/getzep/graphiti) 0.32.0.
+[graphiti-core](https://github.com/getzep/graphiti) 1.0.0 (tag `v1.0.0`, commit `7a8efd5`).
 
 It replaces graphiti's FalkorDB driver in a homelab deployment
 ([homelab#332](https://github.com/sirantd/homelab/issues/332)). The graphs move
@@ -13,10 +13,10 @@ get WAL, MVCC, `statement_timeout`, `pg_dump` and disk-resident storage.
 **Stage B of homelab#332: not deployed.** The CI gate runs against the
 production store:
 
-* graphiti-core's own suite must pass all 31 selected tests, with graphiti's
-  driver fixture shadowed by this driver. The three suite files have 35 test
-  runs (one test is parametrized twice), and four of them are deselected by
-  name (see [The graphiti suite](#the-graphiti-suite)).
+* graphiti-core's own suite must pass all 69 selected tests, with graphiti's
+  driver fixture shadowed by this driver. The 12 suite files have 91 test runs,
+  and 22 of them are deselected by node id (see
+  [The graphiti suite](#the-graphiti-suite)).
 * Every statement that the driver emits must read its label tables through an
   index (see [The plan gate](#the-plan-gate)).
 
@@ -26,7 +26,13 @@ is a later stage of homelab#332, in the homelab image build.
 ## Use
 
 graphiti-core is a peer dependency: install the driver into an environment
-that already has graphiti-core 0.32.0. Pin the driver by commit SHA.
+that already has graphiti-core 1.0.0. Pin the driver by commit SHA.
+
+📌 PyPI has no `graphiti-core` 1.0.0 wheel: the upstream publish failed on
+2026-12-16. The test extra installs the commit of the `v1.0.0` tag (`7a8efd5`)
+from git. The pyproject of that commit says `1.0.0rc1`, so that is the
+installed version. Do not use the `1.0.0rc1` wheel of PyPI. When 1.0.0 is on
+PyPI, pin `==1.0.0`.
 
 ```python
 from graphiti_core import Graphiti
@@ -34,7 +40,7 @@ from graphiti_age_driver import AGEDriver
 
 driver = AGEDriver(host='localhost', user='graphiti', password='...', dbname='graphiti')
 await driver.build_indices_and_constraints()
-graphiti = Graphiti(graph_driver=driver, llm_client=..., embedder=..., cross_encoder=...)
+graphiti = Graphiti(graph_driver=driver, llm_runtime=..., embedder=..., cross_encoder=...)
 ```
 
 | argument | default | meaning |
@@ -87,6 +93,16 @@ pool.
 * AGE gives a vertex one label. The extra labels of an entity go in the list
   property `labels`, without `Entity`. The label filters of a search read that
   property.
+* graphiti-core 1.0 stores a nested attribute value (a map, or a list that
+  holds a map or a list) as a JSON string, and a read gives the JSON string
+  back, on every store. graphiti decodes it only when it extracts the
+  attributes of an entity type. A graph that graphiti-core 0.32 wrote holds
+  such a value as an agtype map, and a read gives it back as a map. ⚠ So
+  after the upgrade, one attribute reads as a map until a write of its node
+  changes it to a JSON string.
+* An episode has the property `episode_metadata` (a JSON string) from
+  graphiti-core 1.0. An episode that graphiti-core 0.32 wrote has no such
+  property, and it reads as `None`.
 * Timestamps are UTC ISO strings, as in the FalkorDB driver. A null value is an
   absent property, as on FalkorDB.
 
@@ -128,10 +144,19 @@ AGE 1.8.0 makes the `id` index of a vertex label, and the `start_id` and
 
 ## Query rules
 
-The driver implements every method of graphiti's graph-operations interface
-(87) and search interface (14). graphiti uses these first, so graphiti's
-FalkorDB Cypher never runs. Each method keeps the rows, the order and the
-errors of graphiti's FalkorDB fallback.
+graphiti-core 1.0 sends every store access through 11 operation objects of
+the driver (`entity_node_ops` ... `next_episode_edge_ops`, `search_ops`,
+`graph_ops`). The driver overrides every public method of the 11 base
+classes, so graphiti's FalkorDB Cypher never runs. `tests/test_surface.py`
+fails when a method is not overridden. Each method keeps the rows, the order,
+the group scope and the errors of graphiti's FalkorDB operations:
+
+* A read by uuid takes the group id. A uuid of another group is not found.
+* `get_by_group_ids` reads each group in the graph of that group, as on
+  FalkorDB. Several groups are merged, newest uuid first.
+* `graph_ops.clear_data` with group ids also clears the graph of each group.
+* An operation joins the caller's transaction (`driver.transaction()`,
+  `execute_write`).
 
 Each rule is a measurement on AGE 1.8.0, and each has a test:
 
@@ -163,56 +188,63 @@ index locks in the same order.
 
 ## The generic query path
 
-A small number of graphiti queries go around the two interfaces to
-`execute_query()` or `session().run()`. The driver runs them as portable
-Cypher, with one result column for each item of the last `RETURN`.
+graphiti-core 1.0 sends no query of its own to `execute_query()` or
+`session().run()`: `tests/test_generic_path.py` checks its source for such a
+call. The graphiti MCP server and the test helpers still use this path. The
+driver runs such a query as portable Cypher, with one result column for each
+item of the last `RETURN`.
 
 * 🚨 A query with a FalkorDB or Neo4j function (`db.idx.fulltext`, `vecf32`,
   `vec.cosineDistance`, `db.index`, `CALL db.`) is refused with
   `UnsupportedQueryError`, before any connection. Such a query comes from a
-  FalkorDB branch of graphiti that leaked past the interfaces.
-* Every other text is compared with `GENERIC_QUERIES`: the saga lookup and the
-  mention count of `remove_episode` in graphiti-core, and the node count of the
+  FalkorDB branch of graphiti that leaked past the operation objects.
+* Every other text is compared with `GENERIC_QUERIES`: the node count of the
   MCP server's `get_status`. If `strict` is set, an unknown text is refused.
   Otherwise it runs, with one warning for each distinct text.
-* The saga lookup and the mention count use a pattern map. AGE compiles it to
-  `properties @> {...}`, which no btree index serves. So the driver runs each
-  of these texts in an equivalent `WHERE` form.
-* `tests/test_generic_path.py` reads each reviewed graphiti text from
-  graphiti-core's source. A graphiti bump that changes a text fails CI.
 
 ## The graphiti suite
 
 `suite/conftest.py` takes the place of graphiti's root conftest. It shadows
 only the `graph_driver` fixture with this driver, in strict mode.
 
-* The suite is upstream's database job: the mocked-LLM files
-  `test_edge_int.py`, `test_graphiti_mock.py` and `test_node_int.py`.
+* The suite is every file of graphiti's tests with a test that takes
+  `graph_driver`, integration tests included: 12 files. Upstream's database
+  job runs 3 of them. `test_episode_group_isolation.py` is not collected: it
+  needs the optional `relate-db` package, and its one driver test is for
+  Neo4j only.
 * `ci/fetch-graphiti-suite.sh` fetches graphiti's tests from the pinned source
-  tarball and lifts the 13 skips for the FalkorDB server
+  tarball and lifts the 9 skips for the FalkorDB server
   (`ci/lift-falkordb-skips.py`). The driver only borrows the provider value.
-* Three deselected tests test functions that no code of graphiti-core or of
-  the MCP server calls. Each one runs FalkorDB Cypher directly.
-* `test_graphiti_retrieve_episodes` is deselected because it saves to the
-  default graph and reads a group graph. It fails on FalkorDB for the same
-  reason. `tests/test_group_graphs.py` runs its assertions in the group graph.
-* `suite/suite_census.py` lists every suite test and each deselection.
-  `tests/test_suite_pins.py` checks the lists against the fetched suite.
-* 🚨 With `AGE_REQUIRED` set, the run fails unless all 31 tests pass and none
+* 8 deselected tests save to the default graph and read a group graph, or
+  the reverse. They fail on FalkorDB for the same reason. With the fixture on
+  the group graph, 6 of them pass; the 2 others save through a namespace that
+  puts one node in another group's graph.
+  `tests/test_group_graphs.py` runs the assertions of
+  `test_graphiti_retrieve_episodes` in the group graph.
+* 12 deselected tests fail on every store in graphiti-core 1.0.0, for a
+  reason in the test. 1 deselected test expects no `Entity` label, which
+  FalkorDB also gives. 1 deselected test needs a real LLM.
+* `suite/suite_census.py` lists every suite test and each deselection with
+  its reason. `tests/test_suite_pins.py` checks the lists against the fetched
+  suite, and fails when a new graphiti file takes `graph_driver`.
+* 🚨 With `AGE_REQUIRED` set, the run fails unless all 69 tests pass and none
   skips. Run the whole suite when you set it.
 
 ## The plan gate
 
-`tests/test_plans.py` calls every interface method on a seeded graph with 1,000
+`tests/test_plans.py` calls every public method of the 11 operation objects on
+a seeded group graph with 1,000
 filler rows on each label. It records each statement at the one place the
 driver sends SQL. Then it asks PostgreSQL for the plan of exactly that
 statement with its parameters. With sequential scans, hash joins and merge
 joins disabled, the plan must have no disabled node. Every scan of a label
 table must carry an `Index Cond`, a `Recheck Cond` or an `Order By`.
 
-* A census fails when an interface method is missing from the workload.
-* Three calls delete or read a whole graph by design, and they are listed by
-  name.
+* A census fails when a method of an operation object is missing from the
+  workload.
+* Three calls delete or read a whole graph by design, and two calls drop and
+  create the indexes. They are listed by name, and their plans are not
+  checked.
 * graphiti's reviewed texts on the generic path get the same check, with the
   parameters that graphiti sends. The `get_status` count reads the whole graph
   by design.
@@ -234,21 +266,23 @@ ci/fetch-graphiti-suite.sh
 .venv/bin/pytest -m "not integration"
 ```
 
-Start the production image with AGE mounted, as CI does. On an arm64 laptop,
-set `AGE_ARCH=arm64`:
+Start the production image with AGE mounted, as CI does. The image digest is
+amd64 only. On an arm64 laptop, keep the amd64 AGE package and run the image
+in emulation with `DOCKER_PLATFORM=linux/amd64`:
 
 ```sh
-AGE_ARCH=arm64 ci/fetch-age.sh .ci-age
-AGE_CONTAINER=graphiti-age AGE_PORT=55435 ci/start-postgres.sh .ci-age
-AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest
-AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest -m "not integration" suite/test_shadow.py \
-  suite/tests/test_edge_int.py suite/tests/test_graphiti_mock.py suite/tests/test_node_int.py
+ci/fetch-age.sh .ci-age
+DOCKER_PLATFORM=linux/amd64 AGE_CONTAINER=graphiti-age AGE_PORT=55435 \
+  ci/start-postgres.sh .ci-age
+AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest -m integration
+AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest -v suite/test_shadow.py \
+  $(sed -n "s|^    'tests/\(.*\.py\)',$|suite/tests/\1|p" suite/suite_census.py | sort -u)
 ```
 
 ### CI
 
-* The `surface` job runs the server-free tests: the interface census, the
-  generic-path guard and the suite census.
+* The `surface` job runs the server-free tests: the census of the operation
+  objects, the generic-path guard and the suite census.
 * The `contract` job runs graphiti's suite and the integration tests on the
   production image digest, as uid 999 with its `PGDATA` and command. AGE is
   mounted read-only, and the tests connect as a non-superuser graph role.
@@ -260,8 +294,9 @@ AGE_PORT=55435 AGE_REQUIRED=1 .venv/bin/pytest -m "not integration" suite/test_s
 
 The pins are in `pyproject.toml` (graphiti-core for the tests) and
 `ci/pins.env` (the PostgreSQL image, the AGE package, and graphiti's source
-tarball). `tests/test_suite_pins.py` fails when the graphiti-core pin and the
-fetched source disagree.
+tarball). `tests/test_suite_pins.py` fails when the installed graphiti-core is
+not the commit `GRAPHITI_REF` of `ci/pins.env`, or when the test extra names
+another commit.
 
 ⚠ PGDG moves superseded packages from `apt.postgresql.org` to
 `apt-archive.postgresql.org`. If `ci/fetch-age.sh` fails with a 404, point

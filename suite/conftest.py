@@ -5,16 +5,16 @@ pinned release next to this file. This conftest takes the place of
 graphiti's root conftest: it shadows only the ``graph_driver`` fixture with the
 AGE driver, and keeps graphiti's ``mock_embedder``.
 
-* The suite is upstream's database job (``unit_tests.yml``,
-  ``database-integration-tests``): the three mocked-LLM test files that take
-  ``graph_driver`` (:data:`SUITE_FILES`), with ``-m "not integration"``.
-  Upstream runs ``test_add_triplet.py`` with no driver at all, so its driver
-  tests never run there, and with graphiti's mock embedder they fail on every
-  store. It is not part of the suite.
+* The suite is every file of graphiti's tests with a test that takes
+  ``graph_driver`` (:data:`SUITE_FILES`), integration tests included. That is
+  more than upstream's database job (``unit_tests.yml``,
+  ``database-integration-tests``), which runs three of these files with
+  ``-m "not integration"``. ``suite_census.py`` names the one file that is
+  not collected, and why.
 * The tests are unchanged, except that ``ci/fetch-graphiti-suite.sh`` lifts
   the skips for the FalkorDB server (``ci/lift-falkordb-skips.py``): the driver
   only borrows the provider value.
-* Four tests are deselected by name. ``suite_census.py`` gives the reason for
+* 22 tests are deselected by node id. ``suite_census.py`` gives the reason for
   each, and ``tests/test_suite_pins.py`` checks that each one exists, so the
   list cannot go stale.
 * The driver runs in strict mode: a graphiti query on the generic path that is
@@ -29,9 +29,10 @@ from __future__ import annotations
 import os
 import sys
 
-# graphiti's helpers import a Neo4j and a FalkorDB driver unless these are set.
+# graphiti's helpers import a Neo4j, a FalkorDB and a Relate driver unless these are set.
 os.environ['DISABLE_NEO4J'] = '1'
 os.environ['DISABLE_FALKORDB'] = '1'
+os.environ['DISABLE_RELATE'] = '1'
 # graphiti's tests import `tests.helpers_test` from the directory of this file.
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -42,7 +43,7 @@ from tests.helpers_test import group_id, group_id_2, mock_embedder  # noqa: E402
 
 from graphiti_age_driver import AGEDriver  # noqa: E402
 
-# The test helpers of graphiti's suite count and print rows with their own Cypher.
+# The Cypher of the test helpers of graphiti's suite.
 HELPER_QUERIES = (
     """
         MATCH (n)
@@ -53,18 +54,12 @@ HELPER_QUERIES = (
         MATCH (n)-[e]->(m)
         WHERE e.uuid IN $uuids
         RETURN COUNT(e) as count
-        UNION ALL
-        MATCH (e:RelatesToNode_)
-        WHERE e.uuid IN $uuids
-        RETURN COUNT(e) as count
         """,
+    # test_node_delete_int.py links an episode to an entity with its own Cypher.
     """
-        MATCH (n)
-        RETURN n.uuid, n.name
-        """,
-    """
-        MATCH (n)-[e]->(m)
-        RETURN n.name, e.uuid, m.name
+        MATCH (episode:Episodic {uuid: $episode_uuid})
+        MATCH (entity:Entity {uuid: $entity_uuid})
+        CREATE (episode)-[:MENTIONS]->(entity)
         """,
 )
 
@@ -74,7 +69,7 @@ SUITE_EMBEDDING_DIM = 384
 
 
 def pytest_collection_modifyitems(config, items):
-    """Deselect the four tests. ``tests/test_suite_pins.py`` checks that they
+    """Deselect the tests of the census. ``tests/test_suite_pins.py`` checks that they
     exist in the fetched suite, so a renamed test cannot slip back in."""
     by_id = {item.nodeid.split('suite/', 1)[-1]: item for item in items}
     deselected = [by_id[test] for test in DESELECTED if test in by_id]
