@@ -42,7 +42,7 @@ jobs:
       AGE_DATABASE: graphiti
       # 🚨 A skipped gate is a green gate. Without a server the fixtures skip.
       # This flag fails the run instead, and it makes suite/conftest.py fail
-      # the suite unless all 31 tests pass.
+      # the suite unless all 69 graphiti tests pass.
       AGE_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
@@ -57,12 +57,23 @@ jobs:
       - run: ci/fetch-graphiti-suite.sh
       - name: graphiti-core suite
         # Its own step, so a red build says which half broke: graphiti's
-        # suite, or the driver's own tests. Expect "33 passed, 4 deselected"
-        # (31 graphiti tests and the 2 shadow checks).
+        # suite, or the driver's own tests. Expect "71 passed, 22 deselected"
+        # (69 graphiti tests and the 2 shadow checks). No marker filter: the
+        # integration tests of the suite files run too (suite/suite_census.py).
         run: >-
-          pytest -m "not integration" -v suite/test_shadow.py
-          suite/tests/test_edge_int.py suite/tests/test_graphiti_mock.py
+          pytest -v suite/test_shadow.py
+          suite/tests/test_add_triplet.py
+          suite/tests/test_crud_operations_int.py
+          suite/tests/test_edge_int.py
+          suite/tests/test_graphiti_int.py
+          suite/tests/test_graphiti_mock.py
+          suite/tests/test_group_isolation_int.py
+          suite/tests/test_identity_properties_int.py
+          suite/tests/test_namespace_group_routing_int.py
+          suite/tests/test_node_delete_int.py
           suite/tests/test_node_int.py
+          suite/tests/test_saga_save_int.py
+          suite/tests/test_type_hierarchy_search_int.py
       - name: driver integration tests
         run: pytest -m integration -v
       - name: server log

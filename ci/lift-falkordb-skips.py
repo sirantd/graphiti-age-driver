@@ -1,12 +1,12 @@
 """Lift the skips that graphiti's suite applies to the FalkorDB server.
 
-graphiti-core's test_graphiti_mock.py skips 13 tests with
+graphiti-core's test_graphiti_mock.py skips 9 tests with
 ``if graph_driver.provider == GraphProvider.FALKORDB: pytest.skip('... fail on
 FalkorDB')``. The skip is about the FalkorDB server. The AGE driver only borrows
 the provider value FALKORDB (graphiti's provider list is closed), so these tests
-(vector search, breadth-first search, the rerankers, bulk writes, communities)
-must run. Upstream runs them on Neo4j. Two of the 13 are in tests that
-suite/conftest.py deselects, so 11 more tests run.
+(vector search, breadth-first search, a reranker, bulk writes, communities)
+must run. Upstream runs them on Neo4j. One of the 9 is in a test that
+suite/conftest.py deselects, so 8 more tests run.
 
 The rewrite is exact: it changes only an ``if`` line whose next line is such a
 skip, and it fails unless it changes exactly EXPECTED lines. A graphiti bump
@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-EXPECTED = 13
+EXPECTED = 9
 CONDITION = 'if graph_driver.provider == GraphProvider.FALKORDB:'
 SKIP = re.compile(r"pytest\.skip\('Skipping as tests? fails? on Falkor(DB|db)'\)")
 LIFTED = 'if False:  # AGE: lifted by ci/lift-falkordb-skips.py'

@@ -3,7 +3,8 @@
 #   <dest>/lib/age.so
 #   <dest>/share/extension/age.control and age--*.sql
 # Usage: ci/fetch-age.sh <dest>
-# Environment: AGE_ARCH=arm64 takes the arm64 package, for a laptop only.
+# Environment: AGE_ARCH=arm64 takes the arm64 package. The pinned image digest
+# is amd64 only, so a laptop keeps amd64 and runs the image in emulation.
 set -euo pipefail
 
 dest=${1:?usage: fetch-age.sh <dest>}
