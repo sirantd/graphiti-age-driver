@@ -24,10 +24,12 @@ dependencies = [
 # because graphiti-core's own suite is the only drift detector for the two
 # driver interfaces.
 #
-# 📌 0.32.0 is graphiti_core_version in the homelab role truenas-graphiti
-# (2026-11-24). ci/pins.env pins the matching test sources.
+# 📌 The release tag v1.0.0 (7a8efd5) has no PyPI release of its own. Its
+# graphiti_core tree is byte for byte the 1.0.0rc1 wheel (sha256 31dff100...),
+# and its pyproject says 1.0.0rc1. The homelab role truenas-graphiti must pin
+# the same version. ci/pins.env pins the matching test sources.
 test = [
-  "graphiti-core==0.32.0",
+  "graphiti-core==1.0.0rc1",
   # As the homelab graphiti image pins it (Dockerfile.j2): openai 3 swapped
   # httpx for httpx2, and graphiti-core imports httpx without declaring it.
   "openai>=2.41.0,<3",

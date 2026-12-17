@@ -1,9 +1,12 @@
-"""graphiti's graph-operations interface on AGE.
+"""graphiti's node, edge and graph-maintenance operations on AGE.
 
-Each method keeps the semantics of graphiti-core 0.32.0's FalkorDB fallback for
-it (``nodes.py``, ``edges.py``, ``search_utils.py``, ``community_operations.py``,
-``graph_data_operations.py``): the same rows, the same order, the same errors.
-The queries are new, for the rules of AGE 1.8.0 (homelab#332, Stage A):
+graphiti-core 1.0 reaches the store through eleven operation objects, which are
+properties of the driver (``entity_node_ops`` ... ``graph_ops``). Each class here
+overrides every public method of its graphiti base class, abstract or concrete,
+because each concrete base method sends FalkorDB or Neo4j Cypher
+(``tests/test_surface.py``). The semantics are those of graphiti-core 1.0's
+FalkorDB operations: the same rows, the same group scope, the same errors. The
+queries are new, for the rules of AGE 1.8.0 (homelab#332, Stage A):
 
 * A lookup by a list of values is ``UNWIND $values AS v ... WHERE n.p = v``.
   ``WHERE n.p IN $values`` compiles to ``agtype_in_operator``, which no index
@@ -25,19 +28,40 @@ The queries are new, for the rules of AGE 1.8.0 (homelab#332, Stage A):
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
 
-from graphiti_core.driver.graph_operations.graph_operations import GraphOperationsInterface
-from graphiti_core.edges import EntityEdge
-from graphiti_core.errors import EdgeNotFoundError, GroupsEdgesNotFoundError, NodeNotFoundError
-from graphiti_core.helpers import parse_db_date
-from graphiti_core.nodes import CommunityNode, EntityNode, EpisodicNode, SagaNode
-from graphiti_core.utils.maintenance.community_operations import Neighbor, label_propagation
+from graphiti_core.driver.operations.community_edge_ops import CommunityEdgeOperations
+from graphiti_core.driver.operations.community_node_ops import CommunityNodeOperations
+from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
+from graphiti_core.driver.operations.entity_node_ops import (
+    EntityNodeOperations,
+    validate_attribute_lookup,
+)
+from graphiti_core.driver.operations.episode_node_ops import (
+    EpisodeNodeOperations,
+    serialize_episode_metadata,
+)
+from graphiti_core.driver.operations.episodic_edge_ops import EpisodicEdgeOperations
+from graphiti_core.driver.operations.graph_ops import GraphMaintenanceOperations
+from graphiti_core.driver.operations.graph_utils import Neighbor, label_propagation
+from graphiti_core.driver.operations.has_episode_edge_ops import HasEpisodeEdgeOperations
+from graphiti_core.driver.operations.next_episode_edge_ops import NextEpisodeEdgeOperations
+from graphiti_core.driver.operations.saga_node_ops import SagaNodeOperations
+from graphiti_core.edges import EntityEdge, entity_edge_attributes_without_endpoint_keys
+from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
+from graphiti_core.helpers import graph_safe_attribute_values
+from graphiti_core.nodes import (
+    NODE_DEDUP_CANDIDATE_LIMIT,
+    CommunityNode,
+    EntityNode,
+    EpisodicNode,
+    SagaNode,
+)
 
 from . import records
-from .driver import AGEDriver, AGEDriverSession
+from .driver import AGEDriver, AGEDriverSession, _DriverTransaction
 from .schema import (
     COMMUNITY,
     ENTITY,
@@ -52,10 +76,13 @@ from .schema import (
     VERTEX_LABELS,
 )
 
-# Node.delete and its two bulk forms act on these three labels for every node
-# class, as on FalkorDB. A saga has its own delete.
+T = TypeVar('T')
+
+# The delete of one entity, episode or community node matches these three
+# labels, as on FalkorDB. A saga has its own delete.
 _NODE_LABELS = (ENTITY, EPISODIC, COMMUNITY)
-# Edge.delete and Edge.delete_by_uuids act on these three labels.
+# The delete of one entity, episodic or community edge, and their delete by
+# uuids, match these three labels, as on FalkorDB.
 _EDGE_DELETE_LABELS = (MENTIONS, RELATES_TO, HAS_MEMBER)
 
 # The ends of each edge label: (source label, target labels).
@@ -79,12 +106,19 @@ _EDGE_RECORD = {
 
 def _age(driver: Any) -> AGEDriver:
     if not isinstance(driver, AGEDriver):
-        raise TypeError(f'the AGE graph operations need an AGEDriver, not {type(driver).__name__}')
+        raise TypeError(f'the AGE operations need an AGEDriver, not {type(driver).__name__}')
     return driver
 
 
-def _session(transaction: Any) -> AGEDriverSession | None:
-    return transaction if isinstance(transaction, AGEDriverSession) else None
+def _session(tx: Any) -> AGEDriverSession | None:
+    """The session of a transaction: from ``execute_write`` (the session itself)
+    or from ``AGEDriver.transaction()``. A transaction of another driver fails:
+    its statements would run outside it."""
+    if tx is None or isinstance(tx, AGEDriverSession):
+        return tx
+    if isinstance(tx, _DriverTransaction):
+        return tx._session
+    raise TypeError(f'the AGE operations need an AGE transaction, not {type(tx).__name__}')
 
 
 def _without_nulls(values: dict[str, Any]) -> dict[str, Any]:
@@ -113,6 +147,8 @@ def _entity_props(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _entity_data(node: EntityNode | dict[str, Any]) -> dict[str, Any]:
+    """graphiti's entity record. A nested attribute value is a JSON string
+    (graphiti-core 1.0, ``graph_safe_attribute_values``)."""
     if isinstance(node, dict):
         return node
     data: dict[str, Any] = {
@@ -123,7 +159,7 @@ def _entity_data(node: EntityNode | dict[str, Any]) -> dict[str, Any]:
         'summary': node.summary,
         'created_at': node.created_at,
     }
-    for key, value in (node.attributes or {}).items():
+    for key, value in graph_safe_attribute_values(node.attributes or {}).items():
         data.setdefault(key, value)
     data['labels'] = list(node.labels)
     return data
@@ -139,6 +175,7 @@ _EPISODE_FIELDS = (
     'entity_edges',
     'created_at',
     'valid_at',
+    'episode_metadata',
 )
 
 
@@ -147,6 +184,11 @@ def _episode_props(node: EpisodicNode | dict[str, Any]) -> dict[str, Any]:
     props = {field: data.get(field) for field in _EPISODE_FIELDS}
     source = props['source']
     props['source'] = getattr(source, 'value', source)
+    # graphiti-core 1.0 stores the metadata as a JSON string. A string is
+    # already serialized.
+    metadata = props['episode_metadata']
+    if not isinstance(metadata, str):
+        props['episode_metadata'] = serialize_episode_metadata(metadata)
     return _without_nulls(props)
 
 
@@ -188,20 +230,22 @@ _ENTITY_EDGE_FIELDS = (
 
 
 def _entity_edge_row(edge: EntityEdge | dict[str, Any]) -> dict[str, Any]:
-    data = edge if isinstance(edge, dict) else edge.model_dump()
-    props = {field: data.get(field) for field in _ENTITY_EDGE_FIELDS}
-    attributes = data.get('attributes') if not isinstance(edge, dict) else None
-    extra = (
-        attributes
-        if attributes is not None
-        else {
+    """An entity edge as graphiti writes it. From an object, the attributes are
+    graph-safe and lose the endpoint keys, as in graphiti-core 1.0. A dict is
+    graphiti's bulk record, which has them so already."""
+    if isinstance(edge, dict):
+        data = edge
+        extra = {
             key: value
             for key, value in data.items()
-            if key not in props
+            if key not in _ENTITY_EDGE_FIELDS
             and key not in ('source_node_uuid', 'target_node_uuid', 'attributes')
         }
-    )
-    for key, value in (extra or {}).items():
+    else:
+        data = edge.model_dump()
+        extra = entity_edge_attributes_without_endpoint_keys(edge)
+    props = {field: data.get(field) for field in _ENTITY_EDGE_FIELDS}
+    for key, value in extra.items():
         props.setdefault(key, value)
     return {
         'uuid': data['uuid'],
@@ -252,7 +296,7 @@ async def upsert_vertices(
     """Create the absent uuids, then replace the properties of each vertex.
 
     With ``create_absent=False`` an absent uuid is not created, so only the
-    vertices that exist change: graphiti's ``node_update_bulk``.
+    vertices that exist change: graphiti's ``update_entity_nodes_bulk``.
 
     ``SET n = props`` replaces the map, as graphiti's ``SET n = $data`` does on
     FalkorDB. For an entity the extra labels accumulate, as FalkorDB labels do:
@@ -303,11 +347,11 @@ async def upsert_edges(
     """Create each absent edge between its two ends, then replace its properties.
 
     With ``create_absent=False`` an absent edge is not created, so only the
-    edges that exist change: graphiti's ``edge_update_bulk``.
+    edges that exist change: graphiti's ``update_entity_edges_bulk``.
 
     As graphiti's ``MERGE (s)-[e:L {uuid}]->(t)`` on FalkorDB: an edge whose end
     is absent is not written. The edge uuid is unique for each label, so a uuid
-    that exists between two other ends fails visibly; graphiti gives such an
+    that exists between two other ends fails visibly. graphiti gives such an
     edge a new uuid itself (``add_triplet``).
     """
     for row in rows:
@@ -352,7 +396,7 @@ def _group_match(alias: str, group_ids: list[str]) -> tuple[str, dict[str, Any]]
 
     graphiti pages one group at a time. For one group the condition is a plain
     equality, so the (group_id, uuid) index serves the condition and the uuid
-    order together; more groups need an ``UNWIND``.
+    order together. More groups need an ``UNWIND``.
     """
     unique = list(dict.fromkeys(group_ids))
     if len(unique) == 1:
@@ -364,17 +408,17 @@ def _group_match(alias: str, group_ids: list[str]) -> tuple[str, dict[str, Any]]
 
 
 async def vertices_by_uuids(
-    driver: AGEDriver, label: str, uuids: list[str]
+    driver: AGEDriver, label: str, uuids: list[str], group_id: str
 ) -> list[dict[str, Any]]:
     if not uuids:
         return []
     rows = await driver._read(
         f"""
         UNWIND $uuids AS wanted
-        MATCH (n:{label}) WHERE n.uuid = wanted
+        MATCH (n:{label}) WHERE n.uuid = wanted AND n.group_id = $group_id
         RETURN properties(n) AS props
         """,
-        {'uuids': list(dict.fromkeys(uuids))},
+        {'uuids': list(dict.fromkeys(uuids)), 'group_id': group_id},
     )
     return [row['props'] for row in rows]
 
@@ -408,27 +452,33 @@ async def delete_vertices(
     driver: AGEDriver,
     labels: Iterable[str],
     uuids: list[str],
-    group_id: str | None = None,
+    group_id: str,
+    tx: AGEDriverSession | None = None,
 ) -> None:
     if not uuids:
         return
-    group_filter = 'AND n.group_id = $group_id' if group_id is not None else ''
     await driver._write(
         [
             (
                 f"""
                 UNWIND $uuids AS wanted
-                MATCH (n:{label}) WHERE n.uuid = wanted {group_filter}
+                MATCH (n:{label}) WHERE n.uuid = wanted AND n.group_id = $group_id
                 DETACH DELETE n
                 """,
                 {'uuids': sorted(set(uuids)), 'group_id': group_id},
             )
             for label in labels
-        ]
+        ],
+        tx=tx,
     )
 
 
-async def delete_group_vertices(driver: AGEDriver, labels: Iterable[str], group_id: str) -> None:
+async def delete_group_vertices(
+    driver: AGEDriver,
+    labels: Iterable[str],
+    group_id: str,
+    tx: AGEDriverSession | None = None,
+) -> None:
     await driver._write(
         [
             (
@@ -439,7 +489,8 @@ async def delete_group_vertices(driver: AGEDriver, labels: Iterable[str], group_
                 {'group_id': group_id},
             )
             for label in labels
-        ]
+        ],
+        tx=tx,
     )
 
 
@@ -449,16 +500,18 @@ def _edge_match(label: str, target_label: str | None = None) -> str:
     return f'(n:{source_label})-[e:{label}]->(m{":" + target if target else ""})'
 
 
-async def edges_by_uuids(driver: AGEDriver, label: str, uuids: list[str]) -> list[Any]:
+async def edges_by_uuids(
+    driver: AGEDriver, label: str, uuids: list[str], group_id: str
+) -> list[Any]:
     if not uuids:
         return []
     rows = await driver._read(
         f"""
         UNWIND $uuids AS wanted
-        MATCH {_edge_match(label)} WHERE e.uuid = wanted
+        MATCH {_edge_match(label)} WHERE e.uuid = wanted AND e.group_id = $group_id
         RETURN properties(e) AS props, n.uuid AS source, m.uuid AS target
         """,
-        {'uuids': list(dict.fromkeys(uuids))},
+        {'uuids': list(dict.fromkeys(uuids)), 'group_id': group_id},
     )
     return [_EDGE_RECORD[label](row['props'], row['source'], row['target']) for row in rows]
 
@@ -469,6 +522,7 @@ async def edges_by_group_ids(
     group_ids: list[str],
     limit: int | None,
     uuid_cursor: str | None,
+    with_embeddings: bool = False,
 ) -> list[Any]:
     if not group_ids:
         return []
@@ -484,157 +538,202 @@ async def edges_by_group_ids(
         """,
         {**params, 'uuid': uuid_cursor, 'limit': limit},
     )
+    if label == RELATES_TO:
+        return [
+            records.entity_edge(row['props'], row['source'], row['target'], with_embeddings)
+            for row in rows
+        ]
     return [_EDGE_RECORD[label](row['props'], row['source'], row['target']) for row in rows]
 
 
 async def delete_edges(
-    driver: AGEDriver, labels: Iterable[str], uuids: list[str], group_id: str | None = None
+    driver: AGEDriver,
+    labels: Iterable[str],
+    uuids: list[str],
+    group_id: str,
+    tx: AGEDriverSession | None = None,
 ) -> None:
     if not uuids:
         return
-    group_filter = 'AND e.group_id = $group_id' if group_id is not None else ''
     await driver._write(
         [
             (
                 f"""
                 UNWIND $uuids AS wanted
-                MATCH ()-[e:{label}]->() WHERE e.uuid = wanted {group_filter}
+                MATCH ()-[e:{label}]->() WHERE e.uuid = wanted AND e.group_id = $group_id
                 DELETE e
                 """,
                 {'uuids': sorted(set(uuids)), 'group_id': group_id},
             )
             for label in labels
-        ]
+        ],
+        tx=tx,
     )
 
 
-async def _one_edge(driver: AGEDriver, label: str, uuid: str) -> Any:
-    edges = await edges_by_uuids(driver, label, [uuid])
-    if not edges:
-        raise EdgeNotFoundError(uuid)
-    return edges[0]
+async def delete_group_edges(
+    driver: AGEDriver, label: str, group_id: str, tx: AGEDriverSession | None = None
+) -> None:
+    await driver._write(
+        [
+            (
+                f"""
+                MATCH ()-[e:{label}]->() WHERE e.group_id = $group_id
+                DELETE e
+                """,
+                {'group_id': group_id},
+            )
+        ],
+        tx=tx,
+    )
 
 
-async def _load_embeddings(
-    driver: AGEDriver, label: str, prop_name: str, uuids: list[str]
+async def load_embeddings(
+    driver: AGEDriver,
+    label: str,
+    prop_name: str,
+    uuids: list[str],
+    group_id: str | None = None,
 ) -> dict[str, list[float]]:
+    """``{uuid: embedding}``. A uuid without an embedding is absent."""
     if not uuids:
         return {}
+    group_filter = 'AND x.group_id = $group_id' if group_id is not None else ''
     if label == RELATES_TO:
-        match = f'MATCH ()-[x:{RELATES_TO}]->() WHERE x.uuid = wanted'
+        match = f'MATCH ()-[x:{RELATES_TO}]->() WHERE x.uuid = wanted {group_filter}'
     else:
-        match = f'MATCH (x:{label}) WHERE x.uuid = wanted'
+        match = f'MATCH (x:{label}) WHERE x.uuid = wanted {group_filter}'
     rows = await driver._read(
         f"""
         UNWIND $uuids AS wanted
         {match}
         RETURN x.uuid AS uuid, x.{prop_name} AS embedding
         """,
-        {'uuids': list(dict.fromkeys(uuids))},
+        {'uuids': list(dict.fromkeys(uuids)), 'group_id': group_id},
     )
     return {row['uuid']: row['embedding'] for row in rows if row['embedding'] is not None}
 
 
-class AGEGraphOperations(GraphOperationsInterface):
-    """Every method of graphiti-core 0.32.0's graph-operations interface."""
+async def by_group_graphs(
+    executor: Any,
+    group_ids: list[str],
+    limit: int | None,
+    read: Callable[[AGEDriver, list[str]], Awaitable[list[T]]],
+) -> list[T]:
+    """Read each group in its own graph, as graphiti-core 1.0 does on FalkorDB.
 
-    # --------------------------
-    # Entity nodes
-    # --------------------------
+    One group reads the group's clone. More groups are merged, newest uuid
+    first, and cut at ``limit``.
+    """
+    age = _age(executor)
+    groups = list(dict.fromkeys(group_ids))
+    if not groups:
+        return []
+    if len(groups) == 1:
+        return await read(age.clone(groups[0]), groups)
+    items: list[T] = []
+    for group_id in groups:
+        items.extend(await read(age.clone(group_id), [group_id]))
+    items.sort(key=lambda item: item.uuid, reverse=True)  # type: ignore[attr-defined]
+    return items[:limit] if limit is not None else items
 
-    async def node_save(self, node: Any, driver: Any) -> None:
-        await upsert_vertices(_age(driver), ENTITY, [_entity_props(_entity_data(node))])
 
-    async def node_delete(self, node: Any, driver: Any) -> None:
-        await delete_vertices(_age(driver), _NODE_LABELS, [node.uuid])
+# ----------------------------------------------------------------------
+# Nodes
+# ----------------------------------------------------------------------
 
-    async def node_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        props = [_entity_props(_entity_data(node)) for node in nodes]
-        await upsert_vertices(_age(driver), ENTITY, props, tx=_session(transaction))
 
-    async def node_update_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        """Concurrent ingestion only: a node that another writer deleted stays deleted."""
-        props = [_entity_props(_entity_data(node)) for node in nodes]
-        await upsert_vertices(
-            _age(driver), ENTITY, props, tx=_session(transaction), create_absent=False
+class _VertexOperations:
+    """The methods that the four node operation classes share."""
+
+    label: str
+    delete_labels: tuple[str, ...]
+    to_props: Callable[[Any], dict[str, Any]]
+    from_props: Callable[[dict[str, Any]], Any]
+
+    async def save(self, executor: Any, node: Any, tx: Any = None) -> None:
+        await upsert_vertices(_age(executor), self.label, [self.to_props(node)], tx=_session(tx))
+
+    async def save_bulk(self, executor: Any, nodes: list[Any], tx: Any = None) -> None:
+        props = [self.to_props(node) for node in nodes]
+        await upsert_vertices(_age(executor), self.label, props, tx=_session(tx))
+
+    async def delete(self, executor: Any, node: Any, tx: Any = None) -> None:
+        await delete_vertices(
+            _age(executor), self.delete_labels, [node.uuid], node.group_id, _session(tx)
         )
 
-    async def node_delete_by_group_id(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_id: str,
-        batch_size: int = 100,
+    async def delete_by_group_id(
+        self, executor: Any, group_id: str, tx: Any = None, batch_size: int = 100
     ) -> None:
-        await delete_group_vertices(_age(driver), _NODE_LABELS, group_id)
+        await delete_group_vertices(_age(executor), (self.label,), group_id, _session(tx))
 
-    async def node_delete_by_uuids(
+    async def delete_by_uuids(
         self,
-        _cls: Any,
-        driver: Any,
+        executor: Any,
         uuids: list[str],
-        group_id: str | None = None,
+        group_id: str,
+        tx: Any = None,
         batch_size: int = 100,
     ) -> None:
-        await delete_vertices(_age(driver), _NODE_LABELS, uuids, group_id)
+        await delete_vertices(_age(executor), (self.label,), uuids, group_id, _session(tx))
 
-    async def node_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        props = await vertices_by_uuids(_age(driver), ENTITY, [uuid])
+    async def get_by_uuid(self, executor: Any, uuid: str, group_id: str) -> Any:
+        props = await vertices_by_uuids(_age(executor), self.label, [uuid], group_id)
         if not props:
             raise NodeNotFoundError(uuid)
-        return records.entity_node(props[0])
+        return self.from_props(props[0])
 
-    async def node_get_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-    ) -> list[Any]:
-        nodes = [
-            records.entity_node(p) for p in await vertices_by_uuids(_age(driver), ENTITY, uuids)
-        ]
-        if group_id is not None:
-            nodes = [node for node in nodes if node.group_id == group_id]
-        return nodes
+    async def get_by_uuids(self, executor: Any, uuids: list[str], group_id: str) -> list[Any]:
+        props = await vertices_by_uuids(_age(executor), self.label, uuids, group_id)
+        return [self.from_props(p) for p in props]
 
-    async def node_get_by_group_ids(
+    async def get_by_group_ids(
         self,
-        _cls: Any,
-        driver: Any,
+        executor: Any,
         group_ids: list[str],
         limit: int | None = None,
         uuid_cursor: str | None = None,
     ) -> list[Any]:
-        props = await vertices_by_group_ids(_age(driver), ENTITY, group_ids, limit, uuid_cursor)
-        return [records.entity_node(p) for p in props]
+        async def read(age: AGEDriver, groups: list[str]) -> list[Any]:
+            props = await vertices_by_group_ids(age, self.label, groups, limit, uuid_cursor)
+            return [self.from_props(p) for p in props]
 
-    async def node_get_by_names(
+        return await by_group_graphs(executor, group_ids, limit, read)
+
+
+class AGEEntityNodeOperations(_VertexOperations, EntityNodeOperations):
+    label = ENTITY
+    delete_labels = _NODE_LABELS
+
+    @staticmethod
+    def to_props(node: Any) -> dict[str, Any]:
+        return _entity_props(_entity_data(node))
+
+    from_props = staticmethod(records.entity_node)
+
+    async def get_by_group_ids(  # type: ignore[override]
         self,
-        _cls: Any,
-        driver: Any,
-        names: list[str],
+        executor: Any,
         group_ids: list[str],
-    ) -> list[Any]:
+        limit: int | None = None,
+        uuid_cursor: str | None = None,
+        with_embeddings: bool = False,
+    ) -> list[EntityNode]:
+        async def read(age: AGEDriver, groups: list[str]) -> list[EntityNode]:
+            props = await vertices_by_group_ids(age, ENTITY, groups, limit, uuid_cursor)
+            return [records.entity_node(p, with_embeddings) for p in props]
+
+        return await by_group_graphs(executor, group_ids, limit, read)
+
+    async def get_by_names(
+        self, executor: Any, names: list[str], group_ids: list[str]
+    ) -> list[EntityNode]:
         unique_names = sorted({name for name in names if name})
         unique_group_ids = sorted({group_id for group_id in group_ids if group_id})
         if not unique_names or not unique_group_ids:
             return []
-        rows = await _age(driver)._read(
+        rows = await _age(executor)._read(
             f"""
             UNWIND $names AS wanted
             MATCH (n:{ENTITY}) WHERE n.name = wanted AND n.group_id IN $group_ids
@@ -644,640 +743,419 @@ class AGEGraphOperations(GraphOperationsInterface):
         )
         return [records.entity_node(row['props']) for row in rows]
 
-    async def node_get_by_attribute_values(
+    async def get_by_attribute_values(
         self,
-        _cls: Any,
-        driver: Any,
+        executor: Any,
         group_id: str,
         attributes: dict[str, Any],
-        node_labels: list[str] | None = None,
-        limit: int = 100,
-    ) -> list[Any]:
-        """The entities of a group whose attributes equal all of ``attributes``.
+        labels: list[str] | None = None,
+        limit: int = NODE_DEDUP_CANDIDATE_LIMIT,
+    ) -> list[EntityNode]:
+        """The entities of a group whose attributes equal all of ``attributes``
+        and that have all of ``labels``, at most ``limit``.
 
-        graphiti calls this only for entity types with identity properties.
-        ``graphiti_entity_types`` is empty in the homelab, so it does not run
-        there today. The group lookup is the index-backed step; the attribute
-        and label tests filter after it.
+        The group lookup is the index-backed step. The attribute and label tests
+        filter after it and before the limit.
         """
         if not attributes:
             return []
-        rows = await _age(driver)._read(
+        validate_attribute_lookup(attributes, labels)
+        wanted_labels = [label for label in labels or [] if label != ENTITY]
+        rows = await _age(executor)._read(
             f"""
             MATCH (n:{ENTITY}) WHERE n.group_id = $group_id
             WITH n, properties(n) AS props
             WHERE all(key IN keys($attributes) WHERE props[key] = $attributes[key])
+              AND all(label IN $labels WHERE label IN coalesce(props.{LABELS_PROPERTY}, []))
             RETURN props
             LIMIT $limit
             """,
-            {'group_id': group_id, 'attributes': attributes, 'limit': limit},
+            {
+                'group_id': group_id,
+                'attributes': attributes,
+                'labels': wanted_labels,
+                'limit': limit,
+            },
         )
-        nodes = [records.entity_node(row['props']) for row in rows]
-        if node_labels:
-            wanted = set(node_labels)
-            nodes = [node for node in nodes if wanted & set(node.labels)]
-        return nodes
+        return [records.entity_node(row['props']) for row in rows]
 
-    async def node_load_embeddings(self, node: Any, driver: Any) -> None:
-        embeddings = await _load_embeddings(_age(driver), ENTITY, 'name_embedding', [node.uuid])
+    async def load_embeddings(self, executor: Any, node: EntityNode, group_id: str) -> None:
+        embeddings = await load_embeddings(
+            _age(executor), ENTITY, 'name_embedding', [node.uuid], group_id
+        )
         if node.uuid not in embeddings:
             raise NodeNotFoundError(node.uuid)
         node.name_embedding = embeddings[node.uuid]
 
-    async def node_load_embeddings_bulk(
-        self,
-        driver: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> dict[str, list[float]]:
+    async def load_embeddings_bulk(
+        self, executor: Any, nodes: list[EntityNode], group_id: str
+    ) -> None:
         uuids = [node.uuid for node in nodes]
-        return await _load_embeddings(_age(driver), ENTITY, 'name_embedding', uuids)
+        embeddings = await load_embeddings(
+            _age(executor), ENTITY, 'name_embedding', uuids, group_id
+        )
+        for node in nodes:
+            if node.uuid in embeddings:
+                node.name_embedding = embeddings[node.uuid]
 
-    # --------------------------
-    # Episodic nodes
-    # --------------------------
+    async def get_episode_mention_count(self, executor: Any, node_uuid: str, group_id: str) -> int:
+        rows = await _age(executor)._read(
+            f"""
+            MATCH (n:{ENTITY}) WHERE n.uuid = $uuid AND n.group_id = $group_id
+            MATCH (e:{EPISODIC})-[:{MENTIONS}]->(n) WHERE e.group_id = $group_id
+            RETURN count(*) AS episode_count
+            """,
+            {'uuid': node_uuid, 'group_id': group_id},
+        )
+        return rows[0]['episode_count'] if rows else 0
 
-    async def episodic_node_save(self, node: Any, driver: Any) -> None:
-        await upsert_vertices(_age(driver), EPISODIC, [_episode_props(node)])
 
-    async def episodic_node_delete(self, node: Any, driver: Any) -> None:
-        await delete_vertices(_age(driver), (EPISODIC,), [node.uuid])
+class AGEEpisodeNodeOperations(_VertexOperations, EpisodeNodeOperations):
+    label = EPISODIC
+    delete_labels = _NODE_LABELS
+    to_props = staticmethod(_episode_props)
+    from_props = staticmethod(records.episodic_node)
 
-    async def episodic_node_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        props = [_episode_props(node) for node in nodes]
-        await upsert_vertices(_age(driver), EPISODIC, props, tx=_session(transaction))
-
-    async def episodic_edge_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        episodic_edges: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        rows = [_plain_edge_row(edge) for edge in episodic_edges]
-        await upsert_edges(_age(driver), MENTIONS, rows, tx=_session(transaction))
-
-    async def episodic_node_delete_by_group_id(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_id: str,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_group_vertices(_age(driver), (EPISODIC,), group_id)
-
-    async def episodic_node_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_vertices(_age(driver), (EPISODIC,), uuids, group_id)
-
-    async def episodic_node_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        props = await vertices_by_uuids(_age(driver), EPISODIC, [uuid])
-        if not props:
-            raise NodeNotFoundError(uuid)
-        return records.episodic_node(props[0])
-
-    async def episodic_node_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        return [
-            records.episodic_node(p) for p in await vertices_by_uuids(_age(driver), EPISODIC, uuids)
-        ]
-
-    async def episodic_node_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        props = await vertices_by_group_ids(_age(driver), EPISODIC, group_ids, limit, uuid_cursor)
-        return [records.episodic_node(p) for p in props]
+    async def get_by_entity_node_uuid(
+        self, executor: Any, entity_node_uuid: str, group_id: str
+    ) -> list[EpisodicNode]:
+        rows = await _age(executor)._read(
+            f"""
+            MATCH (n:{ENTITY}) WHERE n.uuid = $entity_node_uuid AND n.group_id = $group_id
+            MATCH (e:{EPISODIC})-[:{MENTIONS}]->(n) WHERE e.group_id = $group_id
+            RETURN properties(e) AS props
+            """,
+            {'entity_node_uuid': entity_node_uuid, 'group_id': group_id},
+        )
+        unique = _unique((row['props'] for row in rows), key=lambda props: props['uuid'])
+        return [records.episodic_node(props) for props in unique]
 
     async def retrieve_episodes(
         self,
-        driver: Any,
+        executor: Any,
         reference_time: datetime,
         last_n: int = 3,
-        group_ids: list[str] | None = None,
-        source: Any | None = None,
+        source: str | None = None,
         saga: str | None = None,
-    ) -> list[Any]:
-        """Return the ``last_n`` newest episodes at ``reference_time``, oldest first."""
-        age = _age(driver)
-        source_filter = 'AND e.source = $source' if source is not None else ''
-        params: dict[str, Any] = {
-            'reference_time': reference_time,
-            'source': source.name if source is not None else None,
-            'num_episodes': last_n,
-        }
-        if saga is not None:
-            group_id = group_ids[0] if group_ids else None
-            if group_id is None:
-                # FalkorDB matches {group_id: null}, which matches no saga.
-                return []
-            query = f"""
-                MATCH (s:{SAGA}) WHERE s.name = $saga_name AND s.group_id = $group_id
-                MATCH (s)-[:{HAS_EPISODE}]->(e:{EPISODIC})
-                WHERE e.valid_at <= $reference_time {source_filter}
-                RETURN properties(e) AS props
-                ORDER BY e.valid_at DESC, e.created_at DESC
-                LIMIT $num_episodes
-            """
-            params.update(saga_name=saga, group_id=group_id)
-        else:
-            group_filter = 'AND e.group_id IN $group_ids' if group_ids else ''
-            query = f"""
-                MATCH (e:{EPISODIC})
-                WHERE e.valid_at <= $reference_time {group_filter} {source_filter}
-                RETURN properties(e) AS props
-                ORDER BY e.valid_at DESC, e.created_at DESC
-                LIMIT $num_episodes
-            """
-            params['group_ids'] = group_ids
-        rows = await age._read(query, params)
-        return list(reversed([records.episodic_node(row['props']) for row in rows]))
-
-    # --------------------------
-    # Community nodes
-    # --------------------------
-
-    async def community_node_save(self, node: Any, driver: Any) -> None:
-        await upsert_vertices(_age(driver), COMMUNITY, [_community_props(node)])
-
-    async def community_node_delete(self, node: Any, driver: Any) -> None:
-        await delete_vertices(_age(driver), (COMMUNITY,), [node.uuid])
-
-    async def community_node_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        props = [_community_props(node) for node in nodes]
-        await upsert_vertices(_age(driver), COMMUNITY, props, tx=_session(transaction))
-
-    async def community_node_delete_by_group_id(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_id: str,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_group_vertices(_age(driver), (COMMUNITY,), group_id)
-
-    async def community_node_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_vertices(_age(driver), (COMMUNITY,), uuids, group_id)
-
-    async def community_node_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        props = await vertices_by_uuids(_age(driver), COMMUNITY, [uuid])
-        if not props:
-            raise NodeNotFoundError(uuid)
-        return records.community_node(props[0])
-
-    async def community_node_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        return [
-            records.community_node(p)
-            for p in await vertices_by_uuids(_age(driver), COMMUNITY, uuids)
-        ]
-
-    async def community_node_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
+        *,
         group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        props = await vertices_by_group_ids(_age(driver), COMMUNITY, group_ids, limit, uuid_cursor)
-        return [records.community_node(p) for p in props]
+    ) -> list[EpisodicNode]:
+        """The ``last_n`` newest episodes at ``reference_time``, newest first."""
+        return await _episodes_before(
+            _age(executor), reference_time, last_n, group_ids, source or None, saga
+        )
 
-    # --------------------------
-    # Saga nodes
-    # --------------------------
 
-    async def saga_node_save(self, node: Any, driver: Any) -> None:
-        await upsert_vertices(_age(driver), SAGA, [_saga_props(node)])
+class AGECommunityNodeOperations(_VertexOperations, CommunityNodeOperations):
+    label = COMMUNITY
+    delete_labels = _NODE_LABELS
+    to_props = staticmethod(_community_props)
+    from_props = staticmethod(records.community_node)
 
-    async def saga_node_delete(self, node: Any, driver: Any) -> None:
-        await delete_vertices(_age(driver), (SAGA,), [node.uuid])
+    async def load_name_embedding(self, executor: Any, node: CommunityNode, group_id: str) -> None:
+        embeddings = await load_embeddings(
+            _age(executor), COMMUNITY, 'name_embedding', [node.uuid], group_id
+        )
+        if node.uuid not in embeddings:
+            raise NodeNotFoundError(node.uuid)
+        node.name_embedding = embeddings[node.uuid]
 
-    async def saga_node_save_bulk(
+
+class AGESagaNodeOperations(_VertexOperations, SagaNodeOperations):
+    label = SAGA
+    delete_labels = (SAGA,)
+    to_props = staticmethod(_saga_props)
+    from_props = staticmethod(records.saga_node)
+
+    async def get_by_name(self, executor: Any, name: str, group_id: str) -> SagaNode | None:
+        rows = await _age(executor)._read(
+            f"""
+            MATCH (s:{SAGA}) WHERE s.name = $name AND s.group_id = $group_id
+            RETURN properties(s) AS props
+            """,
+            {'name': name, 'group_id': group_id},
+        )
+        return records.saga_node(rows[0]['props']) if rows else None
+
+    async def get_previous_episode_uuid(
         self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        nodes: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        props = [_saga_props(node) for node in nodes]
-        await upsert_vertices(_age(driver), SAGA, props, tx=_session(transaction))
-
-    async def saga_node_delete_by_group_id(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_id: str,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_group_vertices(_age(driver), (SAGA,), group_id)
-
-    async def saga_node_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-        batch_size: int = 100,
-    ) -> None:
-        await delete_vertices(_age(driver), (SAGA,), uuids, group_id)
-
-    async def saga_node_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        props = await vertices_by_uuids(_age(driver), SAGA, [uuid])
-        if not props:
-            raise NodeNotFoundError(uuid)
-        return records.saga_node(props[0])
-
-    async def saga_node_get_by_uuids(self, _cls: Any, driver: Any, uuids: list[str]) -> list[Any]:
-        return [records.saga_node(p) for p in await vertices_by_uuids(_age(driver), SAGA, uuids)]
-
-    async def saga_node_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        props = await vertices_by_group_ids(_age(driver), SAGA, group_ids, limit, uuid_cursor)
-        return [records.saga_node(p) for p in props]
-
-    async def saga_get_previous_episode_uuid(
-        self,
-        driver: Any,
+        executor: Any,
         saga_uuid: str,
         current_episode_uuid: str,
+        group_id: str,
     ) -> str | None:
-        rows = await _age(driver)._read(
+        rows = await _age(executor)._read(
             f"""
-            MATCH (s:{SAGA}) WHERE s.uuid = $saga_uuid
+            MATCH (s:{SAGA}) WHERE s.uuid = $saga_uuid AND s.group_id = $group_id
             MATCH (s)-[:{HAS_EPISODE}]->(e:{EPISODIC})
-            WHERE e.uuid <> $current_episode_uuid
+            WHERE e.group_id = $group_id AND e.uuid <> $current_episode_uuid
             RETURN e.uuid AS uuid
             ORDER BY e.valid_at DESC, e.created_at DESC
             LIMIT 1
             """,
-            {'saga_uuid': saga_uuid, 'current_episode_uuid': current_episode_uuid},
+            {
+                'saga_uuid': saga_uuid,
+                'current_episode_uuid': current_episode_uuid,
+                'group_id': group_id,
+            },
         )
         return rows[0]['uuid'] if rows else None
 
-    async def saga_get_episode_contents(
+    async def get_episodes_for_summary(
         self,
-        driver: Any,
+        executor: Any,
         saga_uuid: str,
-        since: datetime | None = None,
-        limit: int = 200,
-    ) -> list[tuple[str, Any, Any]]:
-        """(content, valid_at, created_at) of the saga's episodes after ``since``,
-        oldest first, as graphiti's own fallback reads them."""
+        group_id: str,
+        since: datetime | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """``{content, valid_at, created_at}`` of the saga's episodes after
+        ``since``, oldest first."""
         since_filter = 'AND e.created_at > $since' if since is not None else ''
-        rows = await _age(driver)._read(
+        return await _age(executor)._read(
             f"""
-            MATCH (s:{SAGA}) WHERE s.uuid = $saga_uuid
+            MATCH (s:{SAGA}) WHERE s.uuid = $saga_uuid AND s.group_id = $group_id
             MATCH (s)-[:{HAS_EPISODE}]->(e:{EPISODIC})
-            WHERE e.created_at IS NOT NULL {since_filter}
+            WHERE e.group_id = $group_id AND e.created_at IS NOT NULL {since_filter}
             RETURN e.content AS content, e.valid_at AS valid_at, e.created_at AS created_at
             ORDER BY e.created_at ASC, e.valid_at ASC
             LIMIT $limit
             """,
-            {'saga_uuid': saga_uuid, 'since': since, 'limit': limit},
-        )
-        contents = []
-        for row in rows:
-            created_at = parse_db_date(row.get('created_at'))
-            if row.get('content') and created_at is not None:
-                contents.append((row['content'], parse_db_date(row.get('valid_at')), created_at))
-        return contents
-
-    # --------------------------
-    # Entity edges
-    # --------------------------
-
-    async def edge_save(self, edge: Any, driver: Any) -> None:
-        await upsert_edges(_age(driver), RELATES_TO, [_entity_edge_row(edge)])
-
-    async def edge_delete(self, edge: Any, driver: Any) -> None:
-        await delete_edges(_age(driver), _EDGE_DELETE_LABELS, [edge.uuid])
-
-    async def edge_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        edges: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        rows = [_entity_edge_row(edge) for edge in edges]
-        await upsert_edges(_age(driver), RELATES_TO, rows, tx=_session(transaction))
-
-    async def edge_update_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        edges: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        """Concurrent ingestion only: an edge that another writer deleted stays deleted."""
-        rows = [_entity_edge_row(edge) for edge in edges]
-        await upsert_edges(
-            _age(driver), RELATES_TO, rows, tx=_session(transaction), create_absent=False
+            {'saga_uuid': saga_uuid, 'group_id': group_id, 'since': since, 'limit': limit},
         )
 
-    async def edge_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
+
+async def _episodes_before(
+    age: AGEDriver,
+    reference_time: datetime,
+    last_n: int,
+    group_ids: list[str] | None,
+    source: str | None,
+    saga: str | None,
+) -> list[EpisodicNode]:
+    """The ``last_n`` newest episodes at ``reference_time``, newest first."""
+    source_filter = 'AND e.source = $source' if source is not None else ''
+    params: dict[str, Any] = {
+        'reference_time': reference_time,
+        'source': source,
+        'num_episodes': last_n,
+    }
+    if saga is not None:
+        group_id = group_ids[0] if group_ids else None
+        if group_id is None:
+            # FalkorDB matches {group_id: null}, which matches no saga.
+            return []
+        query = f"""
+            MATCH (s:{SAGA}) WHERE s.name = $saga_name AND s.group_id = $group_id
+            MATCH (s)-[:{HAS_EPISODE}]->(e:{EPISODIC})
+            WHERE e.valid_at <= $reference_time {source_filter}
+            RETURN properties(e) AS props
+            ORDER BY e.valid_at DESC, e.created_at DESC
+            LIMIT $num_episodes
+        """
+        params.update(saga_name=saga, group_id=group_id)
+    else:
+        group_filter = 'AND e.group_id IN $group_ids' if group_ids else ''
+        query = f"""
+            MATCH (e:{EPISODIC})
+            WHERE e.valid_at <= $reference_time {group_filter} {source_filter}
+            RETURN properties(e) AS props
+            ORDER BY e.valid_at DESC, e.created_at DESC
+            LIMIT $num_episodes
+        """
+        params['group_ids'] = group_ids
+    rows = await age._read(query, params)
+    return [records.episodic_node(row['props']) for row in rows]
+
+
+# ----------------------------------------------------------------------
+# Edges
+# ----------------------------------------------------------------------
+
+
+class _EdgeOperations:
+    """The methods that the five edge operation classes share."""
+
+    label: str
+    delete_labels: tuple[str, ...]
+    to_row: Callable[[Any], dict[str, Any]] = staticmethod(_plain_edge_row)
+
+    async def save(self, executor: Any, edge: Any, tx: Any = None) -> None:
+        await upsert_edges(_age(executor), self.label, [self.to_row(edge)], tx=_session(tx))
+
+    async def save_bulk(self, executor: Any, edges: list[Any], tx: Any = None) -> None:
+        rows = [self.to_row(edge) for edge in edges]
+        await upsert_edges(_age(executor), self.label, rows, tx=_session(tx))
+
+    async def delete(self, executor: Any, edge: Any, tx: Any = None) -> None:
+        await delete_edges(
+            _age(executor), self.delete_labels, [edge.uuid], edge.group_id, _session(tx)
+        )
+
+    async def delete_by_uuids(
+        self, executor: Any, uuids: list[str], group_id: str, tx: Any = None
     ) -> None:
-        await delete_edges(_age(driver), _EDGE_DELETE_LABELS, uuids, group_id)
+        await delete_edges(_age(executor), self.delete_labels, uuids, group_id, _session(tx))
 
-    async def edge_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        return await _one_edge(_age(driver), RELATES_TO, uuid)
+    async def delete_by_group_id(
+        self, executor: Any, group_id: str, tx: Any = None, batch_size: int = 100
+    ) -> None:
+        await delete_group_edges(_age(executor), self.label, group_id, _session(tx))
 
-    async def edge_get_by_uuids(self, _cls: Any, driver: Any, uuids: list[str]) -> list[Any]:
-        return await edges_by_uuids(_age(driver), RELATES_TO, uuids)
+    async def get_by_uuid(self, executor: Any, uuid: str, group_id: str) -> Any:
+        edges = await edges_by_uuids(_age(executor), self.label, [uuid], group_id)
+        if not edges:
+            raise EdgeNotFoundError(uuid)
+        return edges[0]
 
-    async def edge_get_by_group_ids(
+    async def get_by_uuids(self, executor: Any, uuids: list[str], group_id: str) -> list[Any]:
+        return await edges_by_uuids(_age(executor), self.label, uuids, group_id)
+
+    async def get_by_group_ids(
         self,
-        _cls: Any,
-        driver: Any,
+        executor: Any,
         group_ids: list[str],
         limit: int | None = None,
         uuid_cursor: str | None = None,
     ) -> list[Any]:
-        edges = await edges_by_group_ids(_age(driver), RELATES_TO, group_ids, limit, uuid_cursor)
-        if not edges:
-            raise GroupsEdgesNotFoundError(group_ids)
-        return edges
+        async def read(age: AGEDriver, groups: list[str]) -> list[Any]:
+            return await edges_by_group_ids(age, self.label, groups, limit, uuid_cursor)
 
-    async def edge_load_embeddings(self, edge: Any, driver: Any) -> None:
-        embeddings = await _load_embeddings(_age(driver), RELATES_TO, 'fact_embedding', [edge.uuid])
+        return await by_group_graphs(executor, group_ids, limit, read)
+
+
+class AGEEntityEdgeOperations(_EdgeOperations, EntityEdgeOperations):
+    label = RELATES_TO
+    delete_labels = _EDGE_DELETE_LABELS
+    to_row = staticmethod(_entity_edge_row)
+
+    async def get_by_group_ids(  # type: ignore[override]
+        self,
+        executor: Any,
+        group_ids: list[str],
+        limit: int | None = None,
+        uuid_cursor: str | None = None,
+        with_embeddings: bool = False,
+    ) -> list[EntityEdge]:
+        async def read(age: AGEDriver, groups: list[str]) -> list[EntityEdge]:
+            return await edges_by_group_ids(
+                age, RELATES_TO, groups, limit, uuid_cursor, with_embeddings
+            )
+
+        return await by_group_graphs(executor, group_ids, limit, read)
+
+    async def get_between_nodes(
+        self,
+        executor: Any,
+        source_node_uuid: str,
+        target_node_uuid: str,
+        group_id: str,
+    ) -> list[EntityEdge]:
+        rows = await _age(executor)._read(
+            f"""
+            MATCH (n:{ENTITY}) WHERE n.uuid = $source_node_uuid AND n.group_id = $group_id
+            MATCH (n)-[e:{RELATES_TO}]->(m:{ENTITY})
+            WHERE m.uuid = $target_node_uuid AND e.group_id = $group_id
+            RETURN properties(e) AS props, n.uuid AS source, m.uuid AS target
+            """,
+            {
+                'source_node_uuid': source_node_uuid,
+                'target_node_uuid': target_node_uuid,
+                'group_id': group_id,
+            },
+        )
+        return [records.entity_edge(row['props'], row['source'], row['target']) for row in rows]
+
+    async def get_by_node_uuid(
+        self, executor: Any, node_uuid: str, group_id: str
+    ) -> list[EntityEdge]:
+        """The RELATES_TO edges at the node, in either direction: two directed reads."""
+        age = _age(executor)
+        rows = []
+        for pattern in ('(x)-[e:{r}]->(y:{l})', '(y:{l})-[e:{r}]->(x)'):
+            rows += await age._read(
+                f"""
+                MATCH (x:{ENTITY}) WHERE x.uuid = $node_uuid AND x.group_id = $group_id
+                MATCH {pattern.format(r=RELATES_TO, l=ENTITY)}
+                WHERE e.group_id = $group_id
+                RETURN properties(e) AS props, startNode(e).uuid AS source,
+                       endNode(e).uuid AS target
+                """,
+                {'node_uuid': node_uuid, 'group_id': group_id},
+            )
+        unique = _unique(rows, key=lambda row: row['props']['uuid'])
+        return [records.entity_edge(row['props'], row['source'], row['target']) for row in unique]
+
+    async def load_embeddings(self, executor: Any, edge: EntityEdge, group_id: str) -> None:
+        embeddings = await load_embeddings(
+            _age(executor), RELATES_TO, 'fact_embedding', [edge.uuid], group_id
+        )
         if edge.uuid not in embeddings:
             raise EdgeNotFoundError(edge.uuid)
         edge.fact_embedding = embeddings[edge.uuid]
 
-    async def edge_load_embeddings_bulk(
-        self,
-        driver: Any,
-        edges: list[Any],
-        batch_size: int = 100,
-    ) -> dict[str, list[float]]:
+    async def load_embeddings_bulk(
+        self, executor: Any, edges: list[EntityEdge], group_id: str
+    ) -> None:
         uuids = [edge.uuid for edge in edges]
-        return await _load_embeddings(_age(driver), RELATES_TO, 'fact_embedding', uuids)
-
-    # --------------------------
-    # Episodic edges (MENTIONS)
-    # --------------------------
-
-    async def episodic_edge_save(self, edge: Any, driver: Any) -> None:
-        await upsert_edges(_age(driver), MENTIONS, [_plain_edge_row(edge)])
-
-    async def episodic_edge_delete(self, edge: Any, driver: Any) -> None:
-        await delete_edges(_age(driver), (MENTIONS,), [edge.uuid])
-
-    async def episodic_edge_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-    ) -> None:
-        await delete_edges(_age(driver), (MENTIONS,), uuids, group_id)
-
-    async def episodic_edge_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        return await _one_edge(_age(driver), MENTIONS, uuid)
-
-    async def episodic_edge_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        edges = await edges_by_uuids(_age(driver), MENTIONS, uuids)
-        if not edges:
-            raise EdgeNotFoundError(uuids[0] if uuids else '')
-        return edges
-
-    async def episodic_edge_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        edges = await edges_by_group_ids(_age(driver), MENTIONS, group_ids, limit, uuid_cursor)
-        if not edges:
-            raise GroupsEdgesNotFoundError(group_ids)
-        return edges
-
-    # --------------------------
-    # Community edges (HAS_MEMBER)
-    # --------------------------
-
-    async def community_edge_save(self, edge: Any, driver: Any) -> None:
-        await upsert_edges(_age(driver), HAS_MEMBER, [_plain_edge_row(edge)])
-
-    async def community_edge_delete(self, edge: Any, driver: Any) -> None:
-        await delete_edges(_age(driver), (HAS_MEMBER,), [edge.uuid])
-
-    async def community_edge_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-    ) -> None:
-        await delete_edges(_age(driver), (HAS_MEMBER,), uuids, group_id)
-
-    async def community_edge_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        return await _one_edge(_age(driver), HAS_MEMBER, uuid)
-
-    async def community_edge_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        return await edges_by_uuids(_age(driver), HAS_MEMBER, uuids)
-
-    async def community_edge_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        return await edges_by_group_ids(_age(driver), HAS_MEMBER, group_ids, limit, uuid_cursor)
-
-    # --------------------------
-    # Saga edges (HAS_EPISODE)
-    # --------------------------
-
-    async def has_episode_edge_save(self, edge: Any, driver: Any) -> None:
-        await upsert_edges(_age(driver), HAS_EPISODE, [_plain_edge_row(edge)])
-
-    async def has_episode_edge_delete(self, edge: Any, driver: Any) -> None:
-        await delete_edges(_age(driver), (HAS_EPISODE,), [edge.uuid])
-
-    async def has_episode_edge_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        edges: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        rows = [_plain_edge_row(edge) for edge in edges]
-        await upsert_edges(_age(driver), HAS_EPISODE, rows, tx=_session(transaction))
-
-    async def has_episode_edge_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-    ) -> None:
-        await delete_edges(_age(driver), (HAS_EPISODE,), uuids, group_id)
-
-    async def has_episode_edge_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        return await _one_edge(_age(driver), HAS_EPISODE, uuid)
-
-    async def has_episode_edge_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        return await edges_by_uuids(_age(driver), HAS_EPISODE, uuids)
-
-    async def has_episode_edge_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        return await edges_by_group_ids(_age(driver), HAS_EPISODE, group_ids, limit, uuid_cursor)
-
-    # --------------------------
-    # Episode chain edges (NEXT_EPISODE)
-    # --------------------------
-
-    async def next_episode_edge_save(self, edge: Any, driver: Any) -> None:
-        await upsert_edges(_age(driver), NEXT_EPISODE, [_plain_edge_row(edge)])
-
-    async def next_episode_edge_delete(self, edge: Any, driver: Any) -> None:
-        await delete_edges(_age(driver), (NEXT_EPISODE,), [edge.uuid])
-
-    async def next_episode_edge_save_bulk(
-        self,
-        _cls: Any,
-        driver: Any,
-        transaction: Any,
-        edges: list[Any],
-        batch_size: int = 100,
-    ) -> None:
-        rows = [_plain_edge_row(edge) for edge in edges]
-        await upsert_edges(_age(driver), NEXT_EPISODE, rows, tx=_session(transaction))
-
-    async def next_episode_edge_delete_by_uuids(
-        self,
-        _cls: Any,
-        driver: Any,
-        uuids: list[str],
-        group_id: str | None = None,
-    ) -> None:
-        await delete_edges(_age(driver), (NEXT_EPISODE,), uuids, group_id)
-
-    async def next_episode_edge_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
-        return await _one_edge(_age(driver), NEXT_EPISODE, uuid)
-
-    async def next_episode_edge_get_by_uuids(
-        self, _cls: Any, driver: Any, uuids: list[str]
-    ) -> list[Any]:
-        return await edges_by_uuids(_age(driver), NEXT_EPISODE, uuids)
-
-    async def next_episode_edge_get_by_group_ids(
-        self,
-        _cls: Any,
-        driver: Any,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ) -> list[Any]:
-        return await edges_by_group_ids(_age(driver), NEXT_EPISODE, group_ids, limit, uuid_cursor)
-
-    # --------------------------
-    # Search and graph maintenance helpers
-    # --------------------------
-
-    async def get_mentioned_nodes(self, driver: Any, episodes: list[Any]) -> list[Any]:
-        if not episodes:
-            return []
-        rows = await _age(driver)._read(
-            f"""
-            UNWIND $uuids AS wanted
-            MATCH (episode:{EPISODIC}) WHERE episode.uuid = wanted
-            MATCH (episode)-[:{MENTIONS}]->(n:{ENTITY})
-            RETURN properties(n) AS props
-            """,
-            {'uuids': list(dict.fromkeys(episode.uuid for episode in episodes))},
+        embeddings = await load_embeddings(
+            _age(executor), RELATES_TO, 'fact_embedding', uuids, group_id
         )
-        unique = _unique((row['props'] for row in rows), key=lambda props: props['uuid'])
-        return [records.entity_node(props) for props in unique]
+        for edge in edges:
+            if edge.uuid in embeddings:
+                edge.fact_embedding = embeddings[edge.uuid]
 
-    async def get_communities_by_nodes(self, driver: Any, nodes: list[Any]) -> list[Any]:
-        if not nodes:
-            return []
-        rows = await _age(driver)._read(
-            f"""
-            UNWIND $uuids AS wanted
-            MATCH (m:{ENTITY}) WHERE m.uuid = wanted
-            MATCH (c:{COMMUNITY})-[:{HAS_MEMBER}]->(m)
-            RETURN properties(c) AS props
-            """,
-            {'uuids': list(dict.fromkeys(node.uuid for node in nodes))},
-        )
-        unique = _unique((row['props'] for row in rows), key=lambda props: props['uuid'])
-        return [records.community_node(props) for props in unique]
+
+class AGEEpisodicEdgeOperations(_EdgeOperations, EpisodicEdgeOperations):
+    label = MENTIONS
+    delete_labels = _EDGE_DELETE_LABELS
+
+
+class AGECommunityEdgeOperations(_EdgeOperations, CommunityEdgeOperations):
+    label = HAS_MEMBER
+    delete_labels = _EDGE_DELETE_LABELS
+
+
+class AGEHasEpisodeEdgeOperations(_EdgeOperations, HasEpisodeEdgeOperations):
+    label = HAS_EPISODE
+    delete_labels = (HAS_EPISODE,)
+
+
+class AGENextEpisodeEdgeOperations(_EdgeOperations, NextEpisodeEdgeOperations):
+    label = NEXT_EPISODE
+    delete_labels = (NEXT_EPISODE,)
+
+
+# ----------------------------------------------------------------------
+# Graph maintenance
+# ----------------------------------------------------------------------
+
+
+async def _delete_groups(age: AGEDriver, group_ids: list[str]) -> None:
+    if not group_ids:
+        return
+    await age._write(
+        [
+            (
+                f"""
+                UNWIND $group_ids AS wanted
+                MATCH (n:{label}) WHERE n.group_id = wanted
+                DETACH DELETE n
+                """,
+                {'group_ids': sorted(set(group_ids))},
+            )
+            for label in VERTEX_LABELS
+        ]
+    )
+
+
+class AGEGraphMaintenanceOperations(GraphMaintenanceOperations):
+    """Every method of graphiti-core 1.0's graph-maintenance operations."""
 
     async def clear_data(self, driver: Any, group_ids: list[str] | None = None) -> None:
-        """Delete the data of the groups (or all data) in THIS driver's graph.
-
-        As on FalkorDB, the scope is the graph of the driver: a group's data
-        lives in the group's graph, so the MCP ``clear_graph`` tool passes the
-        group's clone.
+        """Delete the data of the groups (or all data) in the driver's graph.
+        Then delete the data of each group in the group's own graph, as on
+        FalkorDB. A group graph that does not exist is not created.
         """
         age = _age(driver)
         if group_ids is None:
@@ -1285,27 +1163,42 @@ class AGEGraphOperations(GraphOperationsInterface):
                 [(f'MATCH (n:{label}) DETACH DELETE n', None) for label in VERTEX_LABELS]
             )
             return
-        await age._write(
-            [
-                (
-                    f"""
-                    UNWIND $group_ids AS wanted
-                    MATCH (n:{label}) WHERE n.group_id = wanted
-                    DETACH DELETE n
-                    """,
-                    {'group_ids': sorted(set(group_ids))},
-                )
-                for label in VERTEX_LABELS
-            ]
+        await _delete_groups(age, group_ids)
+        for group_id in dict.fromkeys(group_ids):
+            group_driver = age.clone(group_id)
+            if group_driver.graph == age.graph:
+                continue
+            if await age._graph_exists(group_driver.graph):
+                await _delete_groups(group_driver, group_ids)
+
+    async def build_indices_and_constraints(
+        self, executor: Any, delete_existing: bool = False
+    ) -> None:
+        await _age(executor)._build_indices(delete_existing)
+
+    async def delete_all_indexes(self, executor: Any) -> None:
+        await _age(executor)._drop_indexes()
+
+    async def get_group_ids_by_uuid(self, executor: Any, label: str, uuid: str) -> list[str]:
+        if label not in VERTEX_LABELS:
+            raise ValueError(f'not a vertex label of the driver: {label!r}')
+        rows = await _age(executor)._read(
+            f"""
+            MATCH (n:{label}) WHERE n.uuid = $uuid
+            RETURN DISTINCT n.group_id AS group_id
+            """,
+            {'uuid': uuid},
         )
+        return [row['group_id'] for row in rows]
 
     async def get_community_clusters(
-        self, driver: Any, group_ids: list[str] | None
-    ) -> list[list[Any]]:
-        """Label propagation over the RELATES_TO projection of each group.
+        self, driver: Any, group_ids: list[str] | None, max_coroutines: int | None = None
+    ) -> list[list[EntityNode]]:
+        """Label propagation over the RELATES_TO projection of each group, in
+        the driver's graph.
 
         One read for each group gives the edge count between each pair of
-        entities in either direction, which graphiti's fallback reads with one
+        entities in either direction. graphiti's base class reads it with one
         query for each entity.
         """
         age = _age(driver)
@@ -1315,9 +1208,9 @@ class AGEGraphOperations(GraphOperationsInterface):
                 'RETURN collect(DISTINCT n.group_id) AS group_ids'
             )
             group_ids = rows[0]['group_ids'] if rows else []
-        clusters: list[list[Any]] = []
+        clusters: list[list[EntityNode]] = []
         for group_id in group_ids or []:
-            nodes = await self.node_get_by_group_ids(None, age, [group_id])
+            nodes = await vertices_by_group_ids(age, ENTITY, [group_id], None, None)
             pairs = await age._read(
                 f"""
                 MATCH (n:{ENTITY}) WHERE n.group_id = $group_id
@@ -1333,133 +1226,114 @@ class AGEGraphOperations(GraphOperationsInterface):
                 if pair['source'] != pair['target']:
                     counts[pair['target']][pair['source']] += pair['count']
             projection = {
-                node.uuid: [
+                props['uuid']: [
                     Neighbor(node_uuid=neighbor, edge_count=count)
-                    for neighbor, count in counts[node.uuid].items()
+                    for neighbor, count in counts[props['uuid']].items()
                 ]
-                for node in nodes
+                for props in nodes
             }
             for cluster in label_propagation(projection):
-                clusters.append(await self.node_get_by_uuids(None, age, cluster))
+                members = await vertices_by_uuids(age, ENTITY, cluster, group_id)
+                clusters.append([records.entity_node(props) for props in members])
         return clusters
 
-    async def remove_communities(self, driver: Any, group_ids: list[str] | None = None) -> None:
-        age = _age(driver)
-        if group_ids:
-            await age._write(
-                [
-                    (
-                        f"""
-                        UNWIND $group_ids AS wanted
-                        MATCH (c:{COMMUNITY}) WHERE c.group_id = wanted
-                        DETACH DELETE c
-                        """,
-                        {'group_ids': sorted(set(group_ids))},
-                    )
-                ]
-            )
-        else:
+    async def remove_communities(self, executor: Any, group_ids: list[str] | None = None) -> None:
+        age = _age(executor)
+        if group_ids is None:
             await age._write([(f'MATCH (c:{COMMUNITY}) DETACH DELETE c', None)])
-
-    async def determine_entity_community(self, driver: Any, entity: Any) -> tuple[Any | None, bool]:
-        """The community of the entity, or the community that most of its
-        RELATES_TO neighbours belong to (then ``True``: the entity must join)."""
-        age = _age(driver)
-        rows = await age._read(
-            f"""
-            MATCH (n:{ENTITY}) WHERE n.uuid = $entity_uuid
-            MATCH (c:{COMMUNITY})-[:{HAS_MEMBER}]->(n)
-            RETURN properties(c) AS props
-            """,
-            {'entity_uuid': entity.uuid},
+            return
+        if not group_ids:
+            return
+        await age._write(
+            [
+                (
+                    f"""
+                    UNWIND $group_ids AS wanted
+                    MATCH (c:{COMMUNITY}) WHERE c.group_id = wanted
+                    DETACH DELETE c
+                    """,
+                    {'group_ids': sorted(set(group_ids))},
+                )
+            ]
         )
-        if rows:
-            return records.community_node(rows[0]['props']), False
 
-        communities = []
-        # AGE refuses a second label on a bound variable, so `m` gets its label
-        # where it is first bound.
-        for direction in ('(n)-[:{r}]->(m:{l})', '(m:{l})-[:{r}]->(n)'):
-            pattern = direction.format(r=RELATES_TO, l=ENTITY)
-            rows = await age._read(
-                f"""
-                MATCH (n:{ENTITY}) WHERE n.uuid = $entity_uuid
-                MATCH {pattern}
-                MATCH (c:{COMMUNITY})-[:{HAS_MEMBER}]->(m)
-                RETURN properties(c) AS props
-                """,
-                {'entity_uuid': entity.uuid},
-            )
-            communities.extend(records.community_node(row['props']) for row in rows)
-
-        counts: dict[str, int] = defaultdict(int)
-        for community in communities:
-            counts[community.uuid] += 1
-        community_uuid, best = None, 0
-        for uuid, count in counts.items():
-            if count > best:
-                community_uuid, best = uuid, count
-        if best == 0:
-            return None, False
-        for community in communities:
-            if community.uuid == community_uuid:
-                return community, True
-        return None, False
-
-    async def episodic_node_get_by_entity_node_uuid(
-        self,
-        _cls: Any,
-        driver: Any,
-        entity_node_uuid: str,
-    ) -> list[Any]:
+    async def get_mentioned_nodes(
+        self, driver: Any, episodes: list[EpisodicNode]
+    ) -> list[EntityNode]:
+        if not episodes:
+            return []
         rows = await _age(driver)._read(
             f"""
-            MATCH (n:{ENTITY}) WHERE n.uuid = $entity_node_uuid
-            MATCH (e:{EPISODIC})-[:{MENTIONS}]->(n)
-            RETURN properties(e) AS props
+            UNWIND $uuids AS wanted
+            MATCH (episode:{EPISODIC}) WHERE episode.uuid = wanted
+            MATCH (episode)-[:{MENTIONS}]->(n:{ENTITY})
+            RETURN properties(n) AS props
             """,
-            {'entity_node_uuid': entity_node_uuid},
+            {'uuids': list(dict.fromkeys(episode.uuid for episode in episodes))},
         )
         unique = _unique((row['props'] for row in rows), key=lambda props: props['uuid'])
-        return [records.episodic_node(props) for props in unique]
+        return [records.entity_node(props) for props in unique]
 
-    async def community_node_load_name_embedding(self, node: Any, driver: Any) -> None:
-        embeddings = await _load_embeddings(_age(driver), COMMUNITY, 'name_embedding', [node.uuid])
-        if node.uuid not in embeddings:
-            raise NodeNotFoundError(node.uuid)
-        node.name_embedding = embeddings[node.uuid]
-
-    async def edge_get_between_nodes(
-        self,
-        _cls: Any,
-        driver: Any,
-        source_node_uuid: str,
-        target_node_uuid: str,
-    ) -> list[Any]:
+    async def get_communities_by_nodes(
+        self, driver: Any, nodes: list[EntityNode]
+    ) -> list[CommunityNode]:
+        if not nodes:
+            return []
         rows = await _age(driver)._read(
             f"""
-            MATCH (n:{ENTITY}) WHERE n.uuid = $source_node_uuid
-            MATCH (n)-[e:{RELATES_TO}]->(m:{ENTITY})
-            WHERE m.uuid = $target_node_uuid
-            RETURN properties(e) AS props, n.uuid AS source, m.uuid AS target
+            UNWIND $uuids AS wanted
+            MATCH (m:{ENTITY}) WHERE m.uuid = wanted
+            MATCH (c:{COMMUNITY})-[:{HAS_MEMBER}]->(m)
+            RETURN properties(c) AS props
             """,
-            {'source_node_uuid': source_node_uuid, 'target_node_uuid': target_node_uuid},
+            {'uuids': list(dict.fromkeys(node.uuid for node in nodes))},
         )
-        return [records.entity_edge(row['props'], row['source'], row['target']) for row in rows]
+        unique = _unique((row['props'] for row in rows), key=lambda props: props['uuid'])
+        return [records.community_node(props) for props in unique]
 
-    async def edge_get_by_node_uuid(self, _cls: Any, driver: Any, node_uuid: str) -> list[Any]:
-        """The RELATES_TO edges at the node, in either direction: two directed reads."""
+    async def retrieve_episodes(
+        self,
+        driver: Any,
+        reference_time: datetime,
+        last_n: int = 3,
+        group_ids: list[str] | None = None,
+        source: Any | None = None,
+        saga: str | None = None,
+    ) -> list[EpisodicNode]:
+        """The ``last_n`` newest episodes at ``reference_time``, oldest first."""
+        episodes = await _episodes_before(
+            _age(driver),
+            reference_time,
+            last_n,
+            group_ids,
+            source.name if source is not None else None,
+            saga,
+        )
+        return list(reversed(episodes))
+
+    async def add_nodes_and_edges_bulk(
+        self,
+        driver: Any,
+        tx: Any,
+        episodes: list[dict],
+        episodic_edges: list[Any],
+        nodes: list[dict],
+        edges: list[dict],
+    ) -> None:
+        """graphiti's bulk write, in the caller's transaction."""
         age = _age(driver)
-        rows = []
-        for pattern in ('(x)-[e:{r}]->(y:{l})', '(y:{l})-[e:{r}]->(x)'):
-            rows += await age._read(
-                f"""
-                MATCH (x:{ENTITY}) WHERE x.uuid = $node_uuid
-                MATCH {pattern.format(r=RELATES_TO, l=ENTITY)}
-                RETURN properties(e) AS props, startNode(e).uuid AS source,
-                       endNode(e).uuid AS target
-                """,
-                {'node_uuid': node_uuid},
-            )
-        unique = _unique(rows, key=lambda row: row['props']['uuid'])
-        return [records.entity_edge(row['props'], row['source'], row['target']) for row in unique]
+        session = _session(tx)
+        await upsert_vertices(age, EPISODIC, [_episode_props(e) for e in episodes], tx=session)
+        await upsert_vertices(age, ENTITY, [_entity_props(n) for n in nodes], tx=session)
+        await upsert_edges(age, MENTIONS, [_plain_edge_row(e) for e in episodic_edges], tx=session)
+        await upsert_edges(age, RELATES_TO, [_entity_edge_row(e) for e in edges], tx=session)
+
+    async def update_entity_nodes_bulk(self, driver: Any, tx: Any, nodes: list[dict]) -> None:
+        """Concurrent ingestion only: a node that another writer deleted stays deleted."""
+        props = [_entity_props(node) for node in nodes]
+        await upsert_vertices(_age(driver), ENTITY, props, tx=_session(tx), create_absent=False)
+
+    async def update_entity_edges_bulk(self, driver: Any, tx: Any, edges: list[dict]) -> None:
+        """Concurrent ingestion only: an edge that another writer deleted stays deleted."""
+        rows = [_entity_edge_row(edge) for edge in edges]
+        await upsert_edges(_age(driver), RELATES_TO, rows, tx=_session(tx), create_absent=False)

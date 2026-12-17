@@ -1,4 +1,4 @@
-"""graphiti's search interface on AGE: SQL on the label tables.
+"""graphiti's search operations on AGE: SQL on the label tables.
 
 Full-text, vector and breadth-first search read the label tables in SQL, not in
 Cypher, because the indexes that serve them are PostgreSQL indexes on
@@ -15,8 +15,9 @@ expressions of the properties:
   edge labels (``[:A|B*1..3]`` is a syntax error), and they load the graph into
   a cache in each backend.
 
-Each method keeps the rows of graphiti-core 0.32.0's FalkorDB fallback for it:
-the same filters, the filter before the limit, the same score threshold.
+Each method keeps the rows of graphiti-core 1.0's base search operations, which
+FalkorDB uses: the same filters, the filter before the limit, the same score
+threshold.
 """
 
 from __future__ import annotations
@@ -25,17 +26,19 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from graphiti_core.driver.falkordb import STOPWORDS
-from graphiti_core.driver.falkordb.fulltext import MAX_QUERY_LENGTH, sanitize_falkor_fulltext_query
-from graphiti_core.driver.search_interface.search_interface import SearchInterface
+from graphiti_core.driver.falkordb.fulltext import (
+    MAX_QUERY_LENGTH,
+    STOPWORDS,
+    sanitize_falkor_fulltext_query,
+)
+from graphiti_core.driver.operations.search_ops import SearchOperations
 from graphiti_core.helpers import validate_group_ids, validate_node_labels
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
-from graphiti_core.search.search_utils import rrf
 from graphiti_core.utils.datetime_utils import convert_datetimes_to_strings
 
 from . import agtype, records
 from .driver import AGEDriver
-from .operations import _age, _load_embeddings
+from .operations import _age, load_embeddings
 from .schema import (
     COMMUNITY,
     ENTITY,
@@ -144,7 +147,7 @@ def edge_filter(search_filter: SearchFilters) -> SqlFilter:
 
     📌 graphiti numbers the date parameters by their place in an AND group
     only, so two OR groups overwrite each other's values. Here each value has
-    its own parameter. ``property_filters`` is not applied, as on FalkorDB.
+    its own parameter.
     """
     sql_filter = SqlFilter()
     if search_filter.edge_types is not None:
@@ -209,8 +212,8 @@ def _edge_rows_to_edges(rows: list[tuple[Any, ...]]) -> list[Any]:
     ]
 
 
-class AGESearchInterface(SearchInterface):
-    """Every method of graphiti-core 0.32.0's search interface."""
+class AGESearchOperations(SearchOperations):
+    """Every method of graphiti-core 1.0's search operations."""
 
     # --------------------------
     # Full text
@@ -222,7 +225,7 @@ class AGESearchInterface(SearchInterface):
         query: str,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         age = _age(driver)
         tsquery = fulltext_tsquery(query, group_ids)
@@ -256,7 +259,7 @@ class AGESearchInterface(SearchInterface):
         query: str,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         age = _age(driver)
         tsquery = fulltext_tsquery(query, group_ids)
@@ -272,9 +275,8 @@ class AGESearchInterface(SearchInterface):
         self,
         driver: Any,
         query: str,
-        search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         age = _age(driver)
         tsquery = fulltext_tsquery(query, group_ids)
@@ -291,7 +293,7 @@ class AGESearchInterface(SearchInterface):
         driver: Any,
         query: str,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         age = _age(driver)
         tsquery = fulltext_tsquery(query, group_ids)
@@ -331,24 +333,15 @@ class AGESearchInterface(SearchInterface):
         self,
         driver: Any,
         search_vector: list[float],
-        source_node_uuid: str | None,
-        target_node_uuid: str | None,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
-        min_score: float = 0.7,
+        limit: int = 10,
+        min_score: float = 0.6,
     ) -> list[Any]:
-        """📌 graphiti's fallback applies the source and target arguments only
-        inside its ``group_ids`` branch. Here each argument applies when it is
-        given."""
         age = _age(driver)
         sql_filter = edge_filter(search_filter)
         if group_ids is not None:
             sql_filter.any_of(prop('e', 'group_id'), group_ids)
-        if source_node_uuid is not None:
-            sql_filter.any_of(prop('n', 'uuid'), [source_node_uuid])
-        if target_node_uuid is not None:
-            sql_filter.any_of(prop('m', 'uuid'), [target_node_uuid])
         g = age.graph
         dims, distance = _distance('e', 'fact_embedding', search_vector)
         sql = (
@@ -372,8 +365,8 @@ class AGESearchInterface(SearchInterface):
         search_vector: list[float],
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
-        min_score: float = 0.7,
+        limit: int = 10,
+        min_score: float = 0.6,
     ) -> list[Any]:
         age = _age(driver)
         sql_filter = node_filter(search_filter)
@@ -387,7 +380,7 @@ class AGESearchInterface(SearchInterface):
         driver: Any,
         search_vector: list[float],
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
         min_score: float = 0.6,
     ) -> list[Any]:
         age = _age(driver)
@@ -420,13 +413,23 @@ class AGESearchInterface(SearchInterface):
         }
         return await age._rows(sql, params, _VECTOR_SETTINGS)
 
+    async def get_embeddings_for_nodes(
+        self, driver: Any, nodes: list[Any]
+    ) -> dict[str, list[float]]:
+        uuids = [node.uuid for node in nodes]
+        return await load_embeddings(_age(driver), ENTITY, 'name_embedding', uuids)
+
+    async def get_embeddings_for_edges(
+        self, driver: Any, edges: list[Any]
+    ) -> dict[str, list[float]]:
+        uuids = [edge.uuid for edge in edges]
+        return await load_embeddings(_age(driver), RELATES_TO, 'fact_embedding', uuids)
+
     async def get_embeddings_for_communities(
-        self,
-        driver: Any,
-        communities: list[Any],
+        self, driver: Any, communities: list[Any]
     ) -> dict[str, list[float]]:
         uuids = [community.uuid for community in communities]
-        return await _load_embeddings(_age(driver), COMMUNITY, 'name_embedding', uuids)
+        return await load_embeddings(_age(driver), COMMUNITY, 'name_embedding', uuids)
 
     # --------------------------
     # Breadth-first search
@@ -467,7 +470,7 @@ class AGESearchInterface(SearchInterface):
         search_filter: SearchFilters,
         bfs_max_depth: int,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         """The entities within ``bfs_max_depth`` directed RELATES_TO / MENTIONS
         hops of an origin, in the origin's group. Each entity once (graphiti's
@@ -501,7 +504,7 @@ class AGESearchInterface(SearchInterface):
         bfs_max_depth: int,
         search_filter: SearchFilters,
         group_ids: list[str] | None = None,
-        limit: int = 100,
+        limit: int = 10,
     ) -> list[Any]:
         """The RELATES_TO edges on the directed RELATES_TO / MENTIONS paths of
         1 to ``bfs_max_depth`` hops from an origin: each edge that leaves a node
@@ -531,21 +534,15 @@ class AGESearchInterface(SearchInterface):
         return _edge_rows_to_edges(await age._rows(sql, params))
 
     # --------------------------
-    # Rerankers
+    # Reranker inputs
     # --------------------------
 
-    async def node_distance_reranker(
-        self,
-        driver: Any,
-        node_uuids: list[str],
-        center_node_uuid: str,
-        min_score: float = 0,
-    ) -> tuple[list[str], list[float]]:
-        """graphiti's FalkorDB reranker: 1 for a direct RELATES_TO neighbour of
-        the centre (either direction), 0 for the others, 10 for the centre."""
+    async def get_node_distance_records(
+        self, driver: Any, node_uuids: list[str], center_node_uuid: str
+    ) -> list[dict[str, Any]]:
+        """``{score: 1, uuid}`` for each node that is a direct RELATES_TO
+        neighbour of the centre, in either direction: two directed reads."""
         age = _age(driver)
-        filtered = [uuid for uuid in node_uuids if uuid != center_node_uuid]
-        scores: dict[str, float] = {center_node_uuid: 0.0}
         neighbours: set[str] = set()
         for pattern in ('(center)-[:{r}]->(n:{l})', '(n:{l})-[:{r}]->(center)'):
             rows = await age._read(
@@ -557,51 +554,22 @@ class AGESearchInterface(SearchInterface):
                 {'center_uuid': center_node_uuid},
             )
             neighbours.update(row['uuid'] for row in rows)
-        for uuid in filtered:
-            scores[uuid] = 1 if uuid in neighbours else float('inf')
-        filtered.sort(key=lambda uuid: scores[uuid])
-        if center_node_uuid in node_uuids:
-            scores[center_node_uuid] = 0.1
-            filtered = [center_node_uuid] + filtered
-        kept = [uuid for uuid in filtered if 1 / scores[uuid] >= min_score]
-        return kept, [1 / scores[uuid] for uuid in kept]
+        return [
+            {'score': 1, 'uuid': uuid} for uuid in dict.fromkeys(node_uuids) if uuid in neighbours
+        ]
 
-    async def episode_mentions_reranker(
-        self,
-        driver: Any,
-        node_uuids: list[list[str]],
-        min_score: float = 0,
-    ) -> tuple[list[str], list[float]]:
-        """graphiti's reranker: RRF order, then the number of episodes that
-        mention each node, most first."""
-        age = _age(driver)
-        sorted_uuids, _ = rrf(node_uuids)
-        scores: dict[str, float] = {}
-        if sorted_uuids:
-            rows = await age._read(
-                f"""
-                UNWIND $uuids AS wanted
-                MATCH (n:{ENTITY}) WHERE n.uuid = wanted
-                MATCH (episode:{EPISODIC})-[:{MENTIONS}]->(n)
-                RETURN n.uuid AS uuid, count(*) AS score
-                """,
-                {'uuids': sorted_uuids},
-            )
-            scores = {row['uuid']: row['score'] for row in rows}
-        for uuid in sorted_uuids:
-            scores.setdefault(uuid, 0)
-        sorted_uuids.sort(key=lambda uuid: scores[uuid], reverse=True)
-        kept = [uuid for uuid in sorted_uuids if scores[uuid] >= min_score]
-        return kept, [scores[uuid] for uuid in kept]
-
-    # --------------------------
-    # Filter builders
-    # --------------------------
-
-    def build_node_search_filters(self, search_filters: SearchFilters) -> Any:
-        """The SQL conditions on the entity ``n`` (graphiti core does not call this)."""
-        return node_filter(search_filters)
-
-    def build_edge_search_filters(self, search_filters: SearchFilters) -> Any:
-        """The SQL conditions on the edge ``e`` and its ends ``n`` and ``m``."""
-        return edge_filter(search_filters)
+    async def get_episode_mention_counts(
+        self, driver: Any, node_uuids: list[str]
+    ) -> list[dict[str, Any]]:
+        """``{score: count, uuid}`` for each node that an episode mentions."""
+        if not node_uuids:
+            return []
+        return await _age(driver)._read(
+            f"""
+            UNWIND $uuids AS wanted
+            MATCH (n:{ENTITY}) WHERE n.uuid = wanted
+            MATCH (episode:{EPISODIC})-[:{MENTIONS}]->(n)
+            RETURN count(*) AS score, n.uuid AS uuid
+            """,
+            {'uuids': list(dict.fromkeys(node_uuids))},
+        )
