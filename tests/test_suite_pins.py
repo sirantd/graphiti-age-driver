@@ -12,7 +12,6 @@ from __future__ import annotations
 import ast
 import importlib.metadata
 import importlib.util
-import json
 import pathlib
 import tomllib
 
@@ -49,33 +48,19 @@ def _test_functions(path: pathlib.Path) -> list[ast.AsyncFunctionDef | ast.Funct
     ]
 
 
-def _pin(name: str) -> str:
-    """One value of ci/pins.env (``NAME='value'``)."""
-    for line in (SUITE.parent / 'ci' / 'pins.env').read_text().splitlines():
-        if line.startswith(f'{name}='):
-            return line.split('=', 1)[1].strip().strip('\'"')
-    raise AssertionError(f'{name} is not in ci/pins.env')
-
-
 def test_the_suite_is_the_release_that_is_installed(fetched):
-    """📌 PyPI has no graphiti-core 1.0.0 wheel (upstream publish failed
-    2026-12-16). The test extra installs the commit of tag v1.0.0 from git, and
-    the suite comes from the tarball of the same commit. When 1.0.0 is on PyPI,
-    pin ``==1.0.0`` and compare the installed version with the fetched one only.
-    The homelab role truenas-graphiti must install the same release."""
-    ref = _pin('GRAPHITI_REF')
-    installed = importlib.metadata.distribution('graphiti-core')
-    direct_url = json.loads(installed.read_text('direct_url.json') or '{}')
+    """The test extra pins one release exactly, and the suite comes from the
+    source tarball of that release (``GRAPHITI_REF`` of ci/pins.env). The homelab
+    role truenas-graphiti must install the same release."""
     source = tomllib.loads((fetched / 'graphiti-pyproject.toml').read_text())['project']['version']
     test_extra = tomllib.loads((SUITE.parent / 'pyproject.toml').read_text())['project'][
         'optional-dependencies'
     ]['test']
 
-    assert direct_url.get('vcs_info', {}).get('commit_id') == ref
     assert [dep for dep in test_extra if dep.startswith('graphiti-core')] == [
-        f'graphiti-core @ git+https://github.com/getzep/graphiti@{ref}'
+        f'graphiti-core=={source}'
     ]
-    assert installed.version == source == '1.0.0rc1'
+    assert importlib.metadata.version('graphiti-core') == source
 
 
 def test_the_census_names_every_test_of_the_suite_files(fetched):
