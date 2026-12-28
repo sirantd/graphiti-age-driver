@@ -3,15 +3,15 @@
 An [Apache AGE](https://age.apache.org/) graph driver for
 [graphiti-core](https://github.com/getzep/graphiti) 1.0.1 (tag `v1.0.1`, commit `946db6b`).
 
-It replaces graphiti's FalkorDB driver in a homelab deployment
-([homelab#332](https://github.com/sirantd/homelab/issues/332)). The graphs move
-into AGE, a PostgreSQL extension, in a shared PostgreSQL 18 server. The graphs
-get WAL, MVCC, `statement_timeout`, `pg_dump` and disk-resident storage.
+It replaced graphiti's FalkorDB driver in a homelab deployment
+([homelab#332](https://github.com/sirantd/homelab/issues/332)). The graphs are
+in AGE, a PostgreSQL extension, in a shared PostgreSQL 18 server. AGE gives them
+WAL, MVCC, `statement_timeout`, `pg_dump` and disk-resident storage.
 
 ## Status
 
-**Stage B of homelab#332: not deployed.** The CI gate runs against the
-production store:
+**Deployed: the homelab graphiti server uses this driver since 2026-11-10.** The
+CI gate runs against the store image that `ci/pins.env` pins:
 
 * graphiti-core's own suite must pass all 69 selected tests, with graphiti's
   driver fixture shadowed by this driver. The 12 suite files have 91 test runs,
@@ -20,8 +20,8 @@ production store:
 * Every statement that the driver emits must read its label tables through an
   index (see [The plan gate](#the-plan-gate)).
 
-The graphiti MCP server needs one more patch for an `age` provider. That patch
-is a later stage of homelab#332, in the homelab image build.
+The graphiti MCP server has no `age` provider of its own. The homelab image build
+adds one with a patch, and installs this driver at a pinned commit.
 
 ## Use
 
@@ -78,7 +78,7 @@ pool.
 
 ## Store layout
 
-* One AGE graph holds one graphiti group, as one FalkorDB graph does now. The
+* One AGE graph holds one graphiti group, as one FalkorDB graph did. The
   driver reports `GraphProvider.FALKORDB`, so graphiti clones the driver for a
   single group (`clone()`), and each clone works on its group's graph. All
   clones share one connection pool.
